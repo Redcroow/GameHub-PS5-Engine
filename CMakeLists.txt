@@ -280,6 +280,18 @@ endif()
 
 if(CHIAKI_ENABLE_TESTS)
 	enable_testing()
+    if(TARGET gamehub-secure-storage-test)
+        add_test(NAME gamehub-secure-storage
+                 COMMAND gamehub-secure-storage-test)
+
+        set_tests_properties(gamehub-secure-storage
+            PROPERTIES
+                TIMEOUT 60
+                FAIL_REGULAR_EXPRESSION
+                "FAKE_GAMEHUB_SECRET_;FAKE_REPLACEMENT_SECRET"
+        )
+    endif()
+
     if(TARGET gamehub-console-dissociation-test)
         add_test(NAME gamehub-console-dissociation
                  COMMAND gamehub-console-dissociation-test)

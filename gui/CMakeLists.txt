@@ -89,6 +89,24 @@ elseif(WIN32)
 endif()
 
 # GameHub shared log sanitization module.
+# GameHub secure storage.
+add_library(gamehub-secure-storage STATIC
+    include/securestorage.h
+    src/securestorage.cpp
+)
+
+target_include_directories(gamehub-secure-storage
+    PUBLIC include
+)
+
+target_link_libraries(gamehub-secure-storage
+    PUBLIC Qt::Core
+)
+
+if(WIN32)
+    target_link_libraries(gamehub-secure-storage PRIVATE crypt32)
+endif()
+
 add_library(gamehub-log-sanitizer STATIC
     include/logsanitizer.h
     src/logsanitizer.cpp
@@ -145,6 +163,7 @@ target_link_libraries(chiaki PkgConfig::LIBPLACEBO placebo-libav-impl)
 
 target_link_libraries(chiaki
     chiaki-lib
+    gamehub-secure-storage
     gamehub-log-sanitizer
     gamehub-ffmpeg-logs
     gamehub-sdl-logs
@@ -214,6 +233,14 @@ install(FILES io.github.streetpea.Chiaki4deck.appdata.xml DESTINATION share/meta
 # GameHub-specific security regression tests.
 if(CHIAKI_ENABLE_TESTS)
     find_package(Qt6 REQUIRED COMPONENTS Network)
+
+    add_executable(gamehub-secure-storage-test
+        tests/securestorage_test.cpp
+    )
+
+    target_link_libraries(gamehub-secure-storage-test
+        PRIVATE gamehub-secure-storage
+    )
 
     add_executable(gamehub-console-dissociation-test
         tests/console_dissociation_test.cpp

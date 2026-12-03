@@ -315,7 +315,7 @@ int real_main(int argc, char *argv[])
 			}
 			if(!found)
 			{
-				printf("No configuration found for '%s'\n", args[1].toLocal8Bit().constData());
+				printf("No configuration found for the requested console.\n");
 				return 1;
 			}
 		}

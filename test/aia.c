@@ -318,7 +318,80 @@ static MunitResult test_aia_pem_roundtrip(const MunitParameter params[], void *u
 	return MUNIT_OK;
 }
 
+static MunitResult test_aia_blob_limit(const MunitParameter params[], void *user)
+{
+    (void)params; (void)user;
+
+    chiaki_aia_blob_reset();
+
+    const size_t limit = CHIAKI_AIA_MAX_BLOB_SIZE;
+    size_t pem_len = 0;
+
+    char *pem = chiaki_aia_der_to_pem(
+        fx_inter_der, sizeof(fx_inter_der), &pem_len);
+
+    munit_assert_not_null(pem);
+    munit_assert_size(pem_len, <, limit);
+
+    char *padded = malloc(limit + 1);
+    munit_assert_not_null(padded);
+
+    memset(padded, ' ', limit + 1);
+    memcpy(padded, pem, pem_len);
+
+    padded[limit] = '\n';
+
+    uint32_t generation = chiaki_aia_blob_generation();
+
+    // Reject oversized input.
+    munit_assert_false(
+        chiaki_aia_blob_add_pem(padded, limit + 1));
+
+    // Reject input whose appended newline exceeds the limit.
+    munit_assert_false(
+        chiaki_aia_blob_add_pem(padded, limit));
+
+    munit_assert_size(chiaki_aia_blob_len(), ==, 0);
+    munit_assert_uint(chiaki_aia_blob_generation(), ==, generation);
+
+    // Accept exactly the configured limit.
+    padded[limit - 1] = '\n';
+
+    munit_assert_true(
+        chiaki_aia_blob_add_pem(padded, limit));
+
+    munit_assert_size(chiaki_aia_blob_len(), ==, limit);
+
+    generation = chiaki_aia_blob_generation();
+
+    // Reject additional data without changing the existing cache.
+    munit_assert_false(
+        chiaki_aia_blob_add_pem(pem, pem_len));
+
+    munit_assert_size(chiaki_aia_blob_len(), ==, limit);
+    munit_assert_uint(chiaki_aia_blob_generation(), ==, generation);
+
+    size_t taken_len = 0;
+    char *taken = chiaki_aia_blob_take(&taken_len);
+
+    munit_assert_not_null(taken);
+    munit_assert_size(taken_len, ==, limit);
+    munit_assert_memory_equal(limit, taken, padded);
+    munit_assert_int(taken[limit], ==, 0);
+
+    free(taken);
+    free(padded);
+    free(pem);
+
+    chiaki_aia_blob_reset();
+
+    munit_assert_size(chiaki_aia_blob_len(), ==, 0);
+
+    return MUNIT_OK;
+}
+
 MunitTest tests_aia[] = {
+    { "/blob_limit", test_aia_blob_limit, aia_blob_setup, aia_blob_teardown, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/pem_roundtrip", test_aia_pem_roundtrip, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/network_policy", test_aia_network_policy, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
 	{ "/exports_verified_chain", test_aia_exports_verified_chain, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

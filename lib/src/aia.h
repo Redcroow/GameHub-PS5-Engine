@@ -70,6 +70,9 @@ ChiakiErrorCode chiaki_aia_recover(
 	const uint8_t *leaf_der, size_t leaf_len,
 	char **pem_out, size_t *pem_len_out, ChiakiLog *log, const ChiakiAiaControl *control);
 
+// Maximum cached issuer data, excluding the terminating NUL.
+#define CHIAKI_AIA_MAX_BLOB_SIZE (1024U * 1024U)
+
 bool chiaki_aia_blob_add_pem(const char *pem, size_t pem_len);
 
 char *chiaki_aia_blob_take(size_t *len_out);

@@ -94,33 +94,42 @@ void chiaki_aia_fini(void)
 
 bool chiaki_aia_blob_add_pem(const char *pem, size_t pem_len)
 {
-	if(!pem || pem_len < sizeof(AIA_PEM_BEGIN) - 1)
-		return false;
+    if(!pem || pem_len < sizeof(AIA_PEM_BEGIN) - 1 ||
+        pem_len > CHIAKI_AIA_MAX_BLOB_SIZE)
+        return false;
 
-	if(memcmp(pem, AIA_PEM_BEGIN, sizeof(AIA_PEM_BEGIN) - 1) != 0)
-		return false;
+    if(memcmp(pem, AIA_PEM_BEGIN, sizeof(AIA_PEM_BEGIN) - 1) != 0)
+        return false;
 
-	chiaki_mutex_lock(&aia_blob_mutex);
+    size_t added = pem_len + (pem[pem_len - 1] != '\n');
 
-	char *grown = (char *)realloc(aia_blob, aia_blob_size + pem_len + 2);
-	if(!grown)
-	{
-		chiaki_mutex_unlock(&aia_blob_mutex);
-		return false;
-	}
+    chiaki_mutex_lock(&aia_blob_mutex);
 
-	memcpy(grown + aia_blob_size, pem, pem_len);
-	size_t added = pem_len;
-	if(pem[pem_len - 1] != '\n')
-		grown[aia_blob_size + added++] = '\n';
-	grown[aia_blob_size + added] = 0;
+    if(added > CHIAKI_AIA_MAX_BLOB_SIZE - aia_blob_size)
+    {
+        chiaki_mutex_unlock(&aia_blob_mutex);
+        return false;
+    }
 
-	aia_blob = grown;
-	aia_blob_size += added;
-	aia_blob_gen++;
+    char *grown = (char *)realloc(aia_blob, aia_blob_size + added + 1);
+    if(!grown)
+    {
+        chiaki_mutex_unlock(&aia_blob_mutex);
+        return false;
+    }
 
-	chiaki_mutex_unlock(&aia_blob_mutex);
-	return true;
+    memcpy(grown + aia_blob_size, pem, pem_len);
+    if(added > pem_len)
+        grown[aia_blob_size + pem_len] = '\n';
+
+    grown[aia_blob_size + added] = 0;
+
+    aia_blob = grown;
+    aia_blob_size += added;
+    aia_blob_gen++;
+
+    chiaki_mutex_unlock(&aia_blob_mutex);
+    return true;
 }
 
 char *chiaki_aia_blob_take(size_t *len_out)

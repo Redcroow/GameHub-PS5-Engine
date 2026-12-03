@@ -166,9 +166,23 @@ static const QRegularExpression &sanitize_session_id_eq_re()
 	return *re;
 }
 
+static const QRegularExpression &sanitize_credentials_re()
+{
+    static const auto *re = new QRegularExpression(
+        R"gh(((?<![A-Za-z0-9_])["']?(?:authorization|proxy[ _-]*authorization|(?:psn[ _-]*)?(?:access[ _-]*token|refresh[ _-]*token|auth[ _-]*token)|(?:psn|oauth)[ _-]*token|rp[ _-]*regist(?:ration)?[ _-]*key|rp[ _-]*key|ap[ _-]*key|(?:console[ _-]*|login[ _-]*|regist(?:ration)?[ _-]*)?pin|(?:psn[ _-]*)?account[ _-]*id|password|client[ _-]*secret|authorization[ _-]*code|redirect[ _-]*code)["']?[ \t]*[:=][ \t]*|\bBearer[ \t]+)[^\r\n]+)gh",
+        QRegularExpression::CaseInsensitiveOption);
+    return *re;
+}
+
 static QString SanitizeLogMessage(const QString &msg)
 {
 	QString sanitized = msg;
+
+    // Redact credential fields before generic identifiers.
+    sanitized.replace(
+        sanitize_credentials_re(),
+        QStringLiteral("\\1<redacted>")
+    );
 
 	sanitized.replace(sanitize_ipv4_re(), QStringLiteral("<redacted-ipv4>"));
 	sanitized.replace(sanitize_ipv6_re(), QStringLiteral("<redacted-ipv6>"));

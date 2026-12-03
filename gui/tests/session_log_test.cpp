@@ -42,6 +42,20 @@ static bool checkSessionLog(bool requestedSanitization)
             "Key: 0123456789abcdef0123456789abcdef"
         );
 
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "Authorization: Bearer FAKE_ACCESS_TOKEN");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "Authorization: Basic FAKE_BASIC_TOKEN");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "refresh_token=FAKE_REFRESH_TOKEN");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "\"access_token\": \"FAKE_JSON_TOKEN\"");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "RP-RegistKey: FAKE_REGISTRATION_KEY");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "rp_key=FAKE_REMOTE_PLAY_KEY");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "ap_key=FAKE_AP_KEY");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "console_pin=12345678");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "Password: FAKE_PASSWORD");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "Bearer FAKE_BEARER_TOKEN");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "client_secret=FAKE_CLIENT_SECRET");
+        CHIAKI_LOGI(log.GetChiakiLog(), "%s", "authorization_code=FAKE_AUTH_CODE");
+        CHIAKI_LOGI(log.GetChiakiLog(), "Login PIN incorrect");
+
         log.PrepareShutdown();
 
         CHIAKI_LOGI(
@@ -66,6 +80,31 @@ static bool checkSessionLog(bool requestedSanitization)
         && content.contains("account_id=<redacted>")
         && content.contains("<redacted-hex>")
         && content.contains("Connection established")
+        && !content.contains("FAKE_ACCESS_TOKEN")
+        && content.contains("Authorization: <redacted>")
+        && !content.contains("FAKE_BASIC_TOKEN")
+        && content.contains("Authorization: <redacted>")
+        && !content.contains("FAKE_REFRESH_TOKEN")
+        && content.contains("refresh_token=<redacted>")
+        && !content.contains("FAKE_JSON_TOKEN")
+        && content.contains("\"access_token\": <redacted>")
+        && !content.contains("FAKE_REGISTRATION_KEY")
+        && content.contains("RP-RegistKey: <redacted>")
+        && !content.contains("FAKE_REMOTE_PLAY_KEY")
+        && content.contains("rp_key=<redacted>")
+        && !content.contains("FAKE_AP_KEY")
+        && content.contains("ap_key=<redacted>")
+        && !content.contains("12345678")
+        && content.contains("console_pin=<redacted>")
+        && !content.contains("FAKE_PASSWORD")
+        && content.contains("Password: <redacted>")
+        && !content.contains("FAKE_BEARER_TOKEN")
+        && content.contains("Bearer <redacted>")
+        && !content.contains("FAKE_CLIENT_SECRET")
+        && content.contains("client_secret=<redacted>")
+        && !content.contains("FAKE_AUTH_CODE")
+        && content.contains("authorization_code=<redacted>")
+        && content.contains("Login PIN incorrect")
         && !content.contains("After shutdown");
 }
 

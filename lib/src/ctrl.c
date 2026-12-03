@@ -835,7 +835,7 @@ CHIAKI_EXPORT ChiakiErrorCode ctrl_message_set_fallback_session_id(ChiakiCtrl *c
 		return err;
 	}
 	memcpy(ctrl->session->session_id, fallback_session_id, sizeof(fallback_session_id));
-	CHIAKI_LOGI(ctrl->session->log, "Ctrl set fallback session Id %s", ctrl->session->session_id);
+	CHIAKI_LOGI(ctrl->session->log, "Ctrl set fallback session ID.");
 	ctrl->session->ctrl_session_id_received = true;
 	chiaki_mutex_unlock(&ctrl->session->state_mutex);
 	chiaki_cond_signal(&ctrl->session->state_cond);
@@ -936,7 +936,7 @@ static void ctrl_message_received_session_id(ChiakiCtrl *ctrl, uint8_t *payload,
 
 	if(payload_size < 2)
 	{
-		CHIAKI_LOGE(ctrl->session->log, "Invalid Session Id \"%s\" received", payload);
+		CHIAKI_LOGE(ctrl->session->log, "Invalid session ID received.");
 		ctrl_message_set_fallback_session_id(ctrl);
 		return;
 	}
@@ -982,7 +982,7 @@ static void ctrl_message_received_session_id(ChiakiCtrl *ctrl, uint8_t *payload,
 	chiaki_mutex_lock(&ctrl->session->state_mutex);
 	memcpy(ctrl->session->session_id, payload, payload_size);
 	ctrl->session->session_id[payload_size] = '\0';
-	CHIAKI_LOGI(ctrl->session->log, "Ctrl received valid Session Id: %s", ctrl->session->session_id);
+	CHIAKI_LOGI(ctrl->session->log, "Ctrl received valid session ID.");
 	ctrl->session->ctrl_session_id_received = true;
 	chiaki_mutex_unlock(&ctrl->session->state_mutex);
 	chiaki_cond_signal(&ctrl->session->state_cond);

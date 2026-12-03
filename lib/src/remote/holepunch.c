@@ -1117,7 +1117,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
     session->console_type = console_type;
     if(console_type == CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4)
     {
-        CHIAKI_LOGV(session->log, "chiaki_holepunch_session_start: Starting holepunch session %s for the Main PS4 console registered to your PlayStation account", session->session_id);
+        CHIAKI_LOGV(session->log, "chiaki_holepunch_session_start: Starting holepunch session for the main PS4 console.");
         err = http_ps4_session_wakeup(session);
         if(err != CHIAKI_ERR_SUCCESS)
         {
@@ -1127,9 +1127,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
     }
     else
     {
-        char duid_str[65];
-        bytes_to_hex(device_uid, 32, duid_str, sizeof(duid_str));
-        CHIAKI_LOGV(session->log, "chiaki_holepunch_session_start: Starting holepunch session %s for the PS5 console with duid %s", session->session_id, duid_str);
+        CHIAKI_LOGV(session->log, "chiaki_holepunch_session_start: Starting holepunch session for the PS5 console.");
         memcpy(session->console_uid, device_uid, sizeof(session->console_uid));
         err = http_start_session(session);
         if (err != CHIAKI_ERR_SUCCESS)
@@ -1238,7 +1236,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
             err = decode_customdata1(session->log, custom_data1, session->custom_data1, sizeof(session->custom_data1));
             if (err != CHIAKI_ERR_SUCCESS)
             {
-                CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Failed to decode \"customData1\": '%s' with error %s", custom_data1, chiaki_error_string(err));
+                CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Failed to decode customData1 with error %s", chiaki_error_string(err));
                 break;
             }
             session->state |= SESSION_STATE_CUSTOMDATA1_RECEIVED;
@@ -3272,7 +3270,7 @@ static ChiakiErrorCode http_create_session(Session *session)
     const char* session_id = json_object_get_string(session_id_json);
     if (strlen(session_id) != 36)
     {
-        CHIAKI_LOGE(session->log, "http_create_session: Unexpected JSON schema, sessionId is not a UUIDv4, was '%s'.", session_id);
+        CHIAKI_LOGE(session->log, "http_create_session: Unexpected session ID length.");
         CHIAKI_LOGV(session->log, "JSON content omitted.");
         err = CHIAKI_ERR_UNKNOWN;
         goto cleanup_json;
@@ -5596,7 +5594,7 @@ static ChiakiErrorCode session_message_parse(
         err = chiaki_base64_decode(skey_str, strlen(skey_str), msg->conn_request->skey, &skey_len);
         if (err != CHIAKI_ERR_SUCCESS)
         {
-            CHIAKI_LOGE(log, "session_message_parse: Failed to decode skey: '%s'", skey_str);
+            CHIAKI_LOGE(log, "session_message_parse: Failed to decode session key.");
             goto cleanup;
         }
 
@@ -5641,7 +5639,7 @@ static ChiakiErrorCode session_message_parse(
             msg->conn_request->local_hashed_id, &local_hashed_id_len);
         if (err != CHIAKI_ERR_SUCCESS)
         {
-            CHIAKI_LOGE(log, "session_message_parse: Failed to decode localHashedId: '%s'", local_hashed_id_str);
+            CHIAKI_LOGE(log, "session_message_parse: Failed to decode local hashed identifier.");
             goto cleanup;
         }
 
@@ -6176,41 +6174,8 @@ cleanup:
 
 static void print_session_request(ChiakiLog *log, ConnectionRequest *req)
 {
-    CHIAKI_LOGV(log, "-----------------CONNECTION REQUEST---------------------");
-    CHIAKI_LOGV(log, "sid: %"PRIu32, req->sid);
-    CHIAKI_LOGV(log, "peer_sid: %"PRIu32, req->peer_sid);
-    char skey[25];
-    ChiakiErrorCode err = chiaki_base64_encode(req->skey, sizeof(req->skey), skey, sizeof(skey));
-    if(err != CHIAKI_ERR_SUCCESS)
-    {
-        char hex[33];
-        bytes_to_hex(req->skey, sizeof(req->skey), hex, sizeof(hex));
-        CHIAKI_LOGE(log, "Error with base64 encoding of skey: %s", hex);
-    }
-    CHIAKI_LOGV(log, "skey: %s", skey);
+    CHIAKI_LOGV(log, "Connection request:");
     CHIAKI_LOGV(log, "nat type %u", req->nat_type);
-    uint8_t zero_bytes0[sizeof(req->default_route_mac_addr)] = {0};
-    if(memcmp(zero_bytes0, req->default_route_mac_addr, sizeof(req->default_route_mac_addr)) != 0)
-    {
-        char mac_addr[18] = {0};
-        uint8_t *mac = req->default_route_mac_addr;
-        snprintf(mac_addr, sizeof(mac_addr), "%02x:%02x:%02x:%02x:%02x:%02x",
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        CHIAKI_LOGV(log, "default_route_mac_addr: %s", mac_addr);
-    }
-    uint8_t zero_bytes[sizeof(req->local_hashed_id)] = {0};
-    if(memcmp(req->local_hashed_id, zero_bytes, sizeof(req->local_hashed_id)) != 0)
-    {
-        char local_hashed_id[29];
-        err = chiaki_base64_encode(req->local_hashed_id, sizeof(req->local_hashed_id), local_hashed_id, sizeof(local_hashed_id));
-        if(err != CHIAKI_ERR_SUCCESS)
-        {
-            char hex[41];
-            bytes_to_hex(req->local_hashed_id, sizeof(req->local_hashed_id), hex, sizeof(hex));
-            CHIAKI_LOGE(log, "Error with base64 encoding of local hashed id: %s", hex);
-        }
-        CHIAKI_LOGV(log, "local hashed id %s", local_hashed_id);
-    }
 }
 
 /**

@@ -280,6 +280,10 @@ endif()
 
 if(CHIAKI_ENABLE_TESTS)
 	enable_testing()
+    if(TARGET gamehub-psn-error-test)
+        add_test(NAME gamehub-psn-errors
+                 COMMAND gamehub-psn-error-test)
+    endif()
 	add_subdirectory(test)
 endif()
 

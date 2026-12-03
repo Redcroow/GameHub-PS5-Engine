@@ -47,7 +47,7 @@ void PSNAccountID::handUserIDResponse(const QString& url, const QJsonDocument& j
     emit Finished();
 }
 
-void PSNAccountID::handleErrorResponse(const QString& url, const QString& error, const QNetworkReply::NetworkError& err) {
-    emit AccountIDError(url, error);
+void PSNAccountID::handleErrorResponse(const QString& /*url*/, const QString& /*error*/, const QNetworkReply::NetworkError& err) {
+    emit AccountIDError(QStringLiteral("PSN authentication failed (network error %1).").arg(static_cast<int>(err)));
     emit Finished();
 }

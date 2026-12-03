@@ -45,8 +45,8 @@ void PSNToken::handleAccessTokenResponse(const QString& url, const QJsonDocument
     emit Finished();
 }
 
-void PSNToken::handleErrorResponse(const QString& url, const QString& error, const QNetworkReply::NetworkError& err) {
-    emit PSNTokenError(QString("[E] : Url (%1) returned error (%2) with error code (%3)").arg(url).arg(error).arg(err));
+void PSNToken::handleErrorResponse(const QString& /*url*/, const QString& /*error*/, const QNetworkReply::NetworkError& err) {
+    emit PSNTokenError(QStringLiteral("PSN token request failed (network error %1).").arg(static_cast<int>(err)));
     if(err == QNetworkReply::ProtocolInvalidOperationError)
         emit UnauthorizedError();
     emit Finished();

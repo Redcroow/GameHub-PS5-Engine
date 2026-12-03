@@ -159,3 +159,37 @@ install(TARGETS chiaki
 install(FILES chiaking.desktop DESTINATION share/applications)
 install(FILES chiaking.png DESTINATION share/icons/hicolor/512x512/apps)
 install(FILES io.github.streetpea.Chiaki4deck.appdata.xml DESTINATION share/metainfo)
+
+
+# GameHub-specific security regression tests.
+if(CHIAKI_ENABLE_TESTS)
+    find_package(Qt6 REQUIRED COMPONENTS Network)
+
+    add_executable(gamehub-psn-error-test
+        tests/psn_error_test.cpp
+        include/psnaccountid.h
+        src/psnaccountid.cpp
+        include/psntoken.h
+        src/psntoken.cpp
+        include/jsonrequester.h
+        src/jsonrequester.cpp
+        include/settings.h
+        src/settings.cpp
+        include/host.h
+        src/host.cpp
+    )
+
+    target_include_directories(gamehub-psn-error-test
+        PRIVATE include
+    )
+
+    target_link_libraries(gamehub-psn-error-test
+        PRIVATE
+        Qt::Core
+        Qt::Gui
+        Qt::Network
+        chiaki-lib
+        SDL2::SDL2
+        PkgConfig::LIBPLACEBO
+    )
+endif()

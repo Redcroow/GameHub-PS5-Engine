@@ -14,8 +14,8 @@
 static void LogCb(ChiakiLogLevel level, const char *msg, void *user);
 static QString SanitizeLogMessage(const QString &msg);
 
-SessionLog::SessionLog(StreamSession *session, uint32_t level_mask, const QString &filename, bool sanitize)
-	: session(session), shutdown(false), sanitize(sanitize)
+SessionLog::SessionLog(StreamSession *session, uint32_t level_mask, const QString &filename, bool /*sanitize*/)
+	: session(session), shutdown(false)
 {
 	chiaki_log_init(&log, level_mask, LogCb, this);
 
@@ -67,7 +67,7 @@ void SessionLog::PrepareShutdown()
 
 void SessionLog::Log(ChiakiLogLevel level, const char *msg)
 {
-	QString sanitized_msg = sanitize ? SanitizeLogMessage(QString::fromUtf8(msg)) : QString::fromUtf8(msg);
+	const QString sanitized_msg = SanitizeLogMessage(QString::fromUtf8(msg));
 	QByteArray sanitized_utf8 = sanitized_msg.toUtf8();
 	const char *output_msg = sanitized_utf8.constData();
 

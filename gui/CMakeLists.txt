@@ -193,3 +193,23 @@ if(CHIAKI_ENABLE_TESTS)
         PkgConfig::LIBPLACEBO
     )
 endif()
+
+
+# GameHub mandatory session log sanitization tests.
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-session-log-test
+        tests/session_log_test.cpp
+        include/sessionlog.h
+        src/sessionlog.cpp
+    )
+
+    target_include_directories(gamehub-session-log-test
+        PRIVATE include
+    )
+
+    target_link_libraries(gamehub-session-log-test
+        PRIVATE
+        Qt::Core
+        chiaki-lib
+    )
+endif()

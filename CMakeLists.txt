@@ -284,6 +284,15 @@ if(CHIAKI_ENABLE_TESTS)
         add_test(NAME gamehub-psn-errors
                  COMMAND gamehub-psn-error-test)
     endif()
+    if(TARGET gamehub-session-log-test)
+        add_test(NAME gamehub-session-logs
+                 COMMAND gamehub-session-log-test)
+
+        set_tests_properties(gamehub-session-logs
+            PROPERTIES FAIL_REGULAR_EXPRESSION
+            "192[.]0[.]2[.]123;FAKE_ACCOUNT_ABC;0123456789abcdef0123456789abcdef"
+        )
+    endif()
 	add_subdirectory(test)
 endif()
 

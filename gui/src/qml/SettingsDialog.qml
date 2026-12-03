@@ -3058,9 +3058,9 @@ DialogView {
                     }
 
                     C.CheckBox {
-                        text: qsTr("Sanitize Logs (checked)")
-                        checked: Chiaki.settings.logSanitize
-                        onToggled: Chiaki.settings.logSanitize = checked
+                        text: qsTr("Sanitize Logs (always enabled)")
+                        enabled: false
+                        checked: true
                     }
 
                         C.CheckBox {

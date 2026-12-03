@@ -258,8 +258,8 @@ class Settings : public QObject
 
 		bool GetLogVerbose() const 				{ return settings.value("settings/log_verbose", false).toBool(); }
 		void SetLogVerbose(bool enabled)		{ settings.setValue("settings/log_verbose", enabled); }
-		bool GetLogSanitize() const            { return settings.value("settings/log_sanitize", true).toBool(); }
-		void SetLogSanitize(bool enabled)      { settings.setValue("settings/log_sanitize", enabled); }
+		bool GetLogSanitize() const            { return true; }
+		void SetLogSanitize(bool /*enabled*/)      { /* Sanitization is mandatory in GameHub. */ }
 		bool GetVSyncEnabled() const           { return settings.value("settings/vsync", false).toBool(); }
 		void SetVSyncEnabled(bool enabled)     { settings.setValue("settings/vsync", enabled); }
 		uint32_t GetLogLevelMask();

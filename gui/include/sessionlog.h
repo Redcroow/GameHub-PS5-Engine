@@ -23,7 +23,6 @@ class SessionLog
 		QFile *file;
 		QMutex file_mutex;
 		QAtomicInteger<bool> shutdown;
-		bool sanitize;
 
 		void Log(ChiakiLogLevel level, const char *msg);
 

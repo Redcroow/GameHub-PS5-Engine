@@ -78,13 +78,11 @@ static inline int sendto_broadcast(ChiakiLog *log, chiaki_socket_t s, const void
 			if(a->ifa_broadaddr->sa_family != to->sa_family)
 				continue;
 			((struct sockaddr_in *)a->ifa_broadaddr)->sin_port = ((const struct sockaddr_in *)to)->sin_port;
-			char addr_buf[64];
-			const char *addr_str = sockaddr_str(a->ifa_broadaddr, addr_buf, sizeof(addr_buf));
-			CHIAKI_LOGV(log, "Broadcast to %s on %s", addr_str ? addr_str : "(null)", a->ifa_name);
+			CHIAKI_LOGV(log, "Sending broadcast on network interface.");
 			int sr = sendto(s, msg, len, flags, a->ifa_broadaddr, sizeof(*a->ifa_broadaddr));
 			if(sr < 0)
 			{
-				CHIAKI_LOGE(log, "Broadcast on iface %s failed: %s", a->ifa_name, strerror(errno));
+				CHIAKI_LOGE(log, "Broadcast on network interface failed: %s", strerror(errno));
 				continue;
 			}
 			r = sr;

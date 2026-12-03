@@ -275,7 +275,7 @@ static ChiakiErrorCode aia_recover_with_store(
 			break;
 		}
 
-		CHIAKI_LOGI(log, "aia: fetching issuer %zu from %s", hop + 1, url);
+		CHIAKI_LOGI(log, "aia: fetching issuer %zu", hop + 1);
 		uint8_t *der = NULL;
 		size_t der_len = 0;
 		bool got = fetch(url, &der, &der_len, fetch_user);

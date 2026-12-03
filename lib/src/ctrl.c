@@ -411,7 +411,7 @@ static ChiakiErrorCode ctrl_connect_tcp(ChiakiCtrl *ctrl)
 		return err;
 	}
 
-	CHIAKI_LOGI(session->log, "Ctrl connected to %s:%d", session->connect_info.hostname, SESSION_CTRL_PORT);
+	CHIAKI_LOGI(session->log, "Ctrl connected to console.");
 	ctrl->sock = sock;
 	return CHIAKI_ERR_SUCCESS;
 }

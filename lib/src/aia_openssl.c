@@ -349,8 +349,7 @@ bool chiaki_aia_peek_leaf(const char *host, uint8_t **der_out, size_t *der_len_o
 	}
 
 	if(!ok)
-		CHIAKI_LOGW(log, "aia: could not read the certificate served by %s: %s",
-			host, curl_easy_strerror(res));
+		CHIAKI_LOGW(log, "aia: could not read the server certificate: %s", curl_easy_strerror(res));
 
 	curl_easy_cleanup(curl);
 	return ok;

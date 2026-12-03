@@ -524,11 +524,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_list_devices(
         {
             long http_code = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-            CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Fetching device list from %s failed with HTTP code %ld", url, http_code);
+            CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Fetching device list failed with HTTP code %ld", http_code);
             CHIAKI_LOGV(log, "HTTP response body omitted.");
             err = CHIAKI_ERR_HTTP_NONOK;
         } else {
-            CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Fetching device list from %s failed with CURL error %s", url, curl_easy_strerror(res));
+            CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Fetching device list failed with CURL error %s", curl_easy_strerror(res));
             err = CHIAKI_ERR_NETWORK;
         }
         goto cleanup;
@@ -538,7 +538,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_list_devices(
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
     if (http_code != 200)
     {
-        CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Fetching device list from %s failed with HTTP code %ld", url, http_code);
+        CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Fetching device list failed with HTTP code %ld", http_code);
         err = CHIAKI_ERR_HTTP_NONOK;
         goto cleanup;
     }
@@ -920,7 +920,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
         session->ws_fqdn = strdup(session->ws_fqdn_override);
         if(!session->ws_fqdn)
             return CHIAKI_ERR_MEMORY;
-        CHIAKI_LOGW(session->log, "chiaki_holepunch_session_create: using overridden websocket FQDN %s", session->ws_fqdn);
+        CHIAKI_LOGW(session->log, "chiaki_holepunch_session_create: using overridden websocket FQDN");
     }
     else
     {
@@ -2008,10 +2008,10 @@ static ChiakiErrorCode get_websocket_fqdn(Session *session, char **fqdn)
         {
             long http_code = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-            CHIAKI_LOGE(session->log, "get_websocket_fqdn: Fetching websocket FQDN from %s failed with HTTP code %ld", ws_fqdn_api_url, http_code);
+            CHIAKI_LOGE(session->log, "get_websocket_fqdn: Fetching websocket FQDN failed with HTTP code %ld", http_code);
             err = CHIAKI_ERR_HTTP_NONOK;
         } else {
-            CHIAKI_LOGE(session->log, "get_websocket_fqdn: Fetching websocket FQDN from %s failed with CURL error %s", ws_fqdn_api_url, curl_easy_strerror(res));
+            CHIAKI_LOGE(session->log, "get_websocket_fqdn: Fetching websocket FQDN failed with CURL error %s", curl_easy_strerror(res));
             err = CHIAKI_ERR_NETWORK;
         }
         goto cleanup;
@@ -2281,16 +2281,14 @@ ws_connect_attempt:
     }
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    CHIAKI_LOGI(session->log, "websocket_thread_func: connecting to %s with peer verification ENABLED (aia blob %zu bytes, gen %u)",
-        session->ws_fqdn, chiaki_aia_blob_len(), chiaki_aia_blob_generation());
+    CHIAKI_LOGI(session->log, "websocket_thread_func: connecting to server with peer verification ENABLED (aia blob %zu bytes, gen %u)", chiaki_aia_blob_len(), chiaki_aia_blob_generation());
 
     res = curl_easy_perform(curl);
 
     if(res != CURLE_OK && res != CURLE_HTTP_RETURNED_ERROR && !aia_attempted && !aia_blob_supported)
     {
         aia_attempted = true;
-        CHIAKI_LOGE(session->log, "websocket_thread_func: %s failed; custom certificate chain repair is disabled or unavailable, keeping the original TLS trust configuration",
-            session->ws_fqdn);
+        CHIAKI_LOGE(session->log, "websocket_thread_func: Connection failed; custom certificate chain repair is disabled or unavailable, keeping the original TLS trust configuration");
     }
     else if(res != CURLE_OK && res != CURLE_HTTP_RETURNED_ERROR && !aia_attempted)
     {
@@ -2306,15 +2304,14 @@ ws_connect_attempt:
 
         if(!certificate_failure)
         {
-            CHIAKI_LOGE(session->log, "websocket_thread_func: %s failed with %s, not a certificate problem, not attempting chain recovery",
-                session->ws_fqdn, curl_easy_strerror(res));
+            CHIAKI_LOGE(session->log, "websocket_thread_func: Connection failed with %s, not a certificate problem, not attempting chain recovery", curl_easy_strerror(res));
             goto ws_after_recovery;
         }
 
         uint8_t *leaf_der = NULL;
         size_t leaf_len = 0;
         if(!chiaki_aia_peek_leaf(session->ws_fqdn, &leaf_der, &leaf_len, session->log, &recovery_control))
-            CHIAKI_LOGE(session->log, "websocket_thread_func: %s served no certificate to walk from", session->ws_fqdn);
+            CHIAKI_LOGE(session->log, "websocket_thread_func: Server provided no certificate for chain recovery");
         else
         {
             char *recovered = NULL;
@@ -2334,7 +2331,7 @@ ws_connect_attempt:
                 free(recovered);
         }
 
-        CHIAKI_LOGE(session->log, "websocket_thread_func: chain recovery failed for %s, failing closed", session->ws_fqdn);
+        CHIAKI_LOGE(session->log, "websocket_thread_func: chain recovery failed, failing closed");
     }
 
 ws_after_recovery:
@@ -2346,13 +2343,13 @@ ws_after_recovery:
         {
             long http_code = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
-            CHIAKI_LOGE(session->log, "websocket_thread_func: Connecting to push notification WebSocket %s failed with HTTP code %ld", ws_url, http_code);
+            CHIAKI_LOGE(session->log, "websocket_thread_func: Connecting to push notification WebSocket failed with HTTP code %ld", http_code);
         } else {
-            CHIAKI_LOGE(session->log, "websocket_thread_func: Connecting to push notification WebSocket %s failed with CURL error %s", ws_url, curl_easy_strerror(res));
+            CHIAKI_LOGE(session->log, "websocket_thread_func: Connecting to push notification WebSocket failed with CURL error %s", curl_easy_strerror(res));
         }
         goto cleanup;
     }
-    CHIAKI_LOGV(session->log, "websocket_thread_func: Connected to push notification WebSocket %s", ws_url);
+    CHIAKI_LOGV(session->log, "websocket_thread_func: Connected to push notification WebSocket.");
     ChiakiErrorCode err = chiaki_mutex_lock(&session->state_mutex);
     assert(err == CHIAKI_ERR_SUCCESS);
     session->ws_open = true;
@@ -3770,7 +3767,7 @@ static ChiakiErrorCode get_client_addr_local(Session *session, Candidate *local_
     addr.sin_addr.s_addr = gethostid();
     if (!inet_ntop(AF_INET,  &(addr.sin_addr), local_console_candidate->addr, sizeof(local_console_candidate->addr)))
     {
-        CHIAKI_LOGE(session->log, "%s: inet_ntop failed with error: " CHIAKI_SOCKET_ERROR_FMT "\n", addr.sin_addr.s_addr, CHIAKI_SOCKET_ERROR_VALUE);
+        CHIAKI_LOGE(session->log, "inet_ntop failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
         CHIAKI_LOGE(session->log, "Couldn't find a valid external address!");
         return CHIAKI_ERR_NETWORK;
     }
@@ -3807,7 +3804,7 @@ static ChiakiErrorCode get_client_addr_local(Session *session, Candidate *local_
         }
         if (!inet_ntop(current_addr->ifa_addr->sa_family, in_addr, local_console_candidate->addr, sizeof(local_console_candidate->addr)))
         {
-            CHIAKI_LOGE(session->log, "%s: inet_ntop failed with error: " CHIAKI_SOCKET_ERROR_FMT "\n", current_addr->ifa_name, CHIAKI_SOCKET_ERROR_VALUE);
+            CHIAKI_LOGE(session->log, "inet_ntop failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
             continue;
         }
         status = true;
@@ -4208,7 +4205,7 @@ static ChiakiErrorCode check_candidates(
 
         if (getaddrinfo(candidate->addr, service_remote, &hints, &addr_remote) != 0)
         {
-            CHIAKI_LOGE(session->log, "check_candidates: getaddrinfo failed for %s:%d with error " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+            CHIAKI_LOGE(session->log, "check_candidates: getaddrinfo failed for candidate with error " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
             err = CHIAKI_ERR_UNKNOWN;
             continue;
         }
@@ -4222,7 +4219,7 @@ static ChiakiErrorCode check_candidates(
                 {
                     if (sendto(session->ipv4_sock, (CHIAKI_SOCKET_BUF_TYPE) request_buf[0], sizeof(request_buf[0]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
                     {
-                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for %s:%d (type %d) with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, candidate->type, CHIAKI_SOCKET_ERROR_VALUE);
+                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for candidate type %d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->type, CHIAKI_SOCKET_ERROR_VALUE);
                         err = CHIAKI_ERR_NETWORK;
                         freeaddrinfo(addr_remote);
                         continue;
@@ -4236,7 +4233,7 @@ static ChiakiErrorCode check_candidates(
                             continue;
                         if (sendto(socks[j], (CHIAKI_SOCKET_BUF_TYPE) request_buf[0], sizeof(request_buf[0]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
                         {
-                            CHIAKI_LOGW(session->log, "check_candidates: Sending request for socket %d failed for %s:%d with error, closing socket: " CHIAKI_SOCKET_ERROR_FMT, j, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+                            CHIAKI_LOGW(session->log, "check_candidates: Sending request for socket %d failed, closing socket: " CHIAKI_SOCKET_ERROR_FMT, j, CHIAKI_SOCKET_ERROR_VALUE);
                             if (!CHIAKI_SOCKET_IS_INVALID(socks[j]))
                             {
                                 CHIAKI_SOCKET_CLOSE(socks[j]);
@@ -4253,7 +4250,7 @@ static ChiakiErrorCode check_candidates(
                 {
                     if (sendto(session->ipv6_sock, (CHIAKI_SOCKET_BUF_TYPE) request_buf[0], sizeof(request_buf[0]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
                     {
-                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for %s:%d (type %d) with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, candidate->type, CHIAKI_SOCKET_ERROR_VALUE);
+                        CHIAKI_LOGW(session->log, "check_candidates: Sending request failed for candidate type %d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->type, CHIAKI_SOCKET_ERROR_VALUE);
                         err = CHIAKI_ERR_NETWORK;
                         freeaddrinfo(addr_remote);
                         continue;
@@ -4522,7 +4519,6 @@ static ChiakiErrorCode check_candidates(
                 if(retry_counter < SELECT_CANDIDATE_TRIES && !received_response)
                 {
                     retry_counter++;
-                    Candidate *candidate = NULL;
                     chiaki_socket_t sock = CHIAKI_INVALID_SOCKET;
                     CHIAKI_LOGI(session->log, "check_candidates: Resending requests to all candidates TRY %d... waiting for 1st response", retry_counter);
                     for (int i=0; i < num_candidates + extra_addresses_used; i++)
@@ -4538,10 +4534,9 @@ static ChiakiErrorCode check_candidates(
                         }
                         if(CHIAKI_SOCKET_IS_INVALID(sock))
                             continue;
-                        candidate = &candidates[i];
                         if (sendto(sock, (CHIAKI_SOCKET_BUF_TYPE) request_buf[0], sizeof(request_buf[0]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
                         {
-                            CHIAKI_LOGE(session->log, "check_candidates: Sending request failed for %s:%d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+                            CHIAKI_LOGE(session->log, "check_candidates: Sending request to candidate failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                             continue;
                         }
                     }
@@ -4696,16 +4691,16 @@ static ChiakiErrorCode check_candidates(
                 memcpy((struct sockaddr *)&addrs[i], recv_address, recv_len);
                 lens[i] = recv_len;
                 extra_addresses_used++;
-                CHIAKI_LOGI(session->log, "check_candidates: Received new candidate at %s:%d", candidate->addr, candidate->port);
+                CHIAKI_LOGI(session->log, "check_candidates: Received new candidate");
             }
             free(recv_address);
         }
-        CHIAKI_LOGV(session->log, "check_candidates: Received data from %s:%d", candidate->addr, candidate->port);
+        CHIAKI_LOGV(session->log, "check_candidates: Received data from candidate");
         if (response_len != sizeof(response_buf))
         {
             if(candidate->type == CANDIDATE_TYPE_DERIVED)
                 continue;
-            CHIAKI_LOGE(session->log, "check_candidates: Received response of unexpected size %zd from %s:%d", response_len, candidate->addr, candidate->port);
+            CHIAKI_LOGE(session->log, "check_candidates: Received response of unexpected size %zd from candidate", response_len);
             err = CHIAKI_ERR_NETWORK;
             goto cleanup_sockets;
         }
@@ -4721,7 +4716,7 @@ static ChiakiErrorCode check_candidates(
             {
                 if (sendto(candidate_sock, (CHIAKI_SOCKET_BUF_TYPE) request_buf[0], sizeof(request_buf[0]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
                 {
-                    CHIAKI_LOGE(session->log, "check_candidates: Sending request failed for %s:%d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+                    CHIAKI_LOGE(session->log, "check_candidates: Sending request to candidate failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                     goto cleanup_sockets;
                 }
             }
@@ -4729,7 +4724,7 @@ static ChiakiErrorCode check_candidates(
         }
         if (msg_type != MSG_TYPE_RESP)
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Received response of unexpected type %"PRIu32" from %s:%d", msg_type, candidate->addr, candidate->port);
+            CHIAKI_LOGE(session->log, "check_candidates: Received response of unexpected type %"PRIu32" from candidate", msg_type);
             chiaki_log_hexdump(session->log, CHIAKI_LOG_ERROR, response_buf, 88);
             err = CHIAKI_ERR_UNKNOWN;
             if(candidate->type == CANDIDATE_TYPE_DERIVED)
@@ -4740,7 +4735,7 @@ static ChiakiErrorCode check_candidates(
         int responses = responses_received[i];
         if(memcmp(response_buf + 0x4b, request_id[responses], sizeof(request_id[responses])) != 0)
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Received response with unexpected request ID from %s:%d", candidate->addr, candidate->port);
+            CHIAKI_LOGE(session->log, "check_candidates: Received response with unexpected request ID from candidate");
             CHIAKI_LOGE(session->log, "check_candidates: Request ID expected:");
             chiaki_log_hexdump(session->log, CHIAKI_LOG_ERROR, request_id[responses], 5);
             CHIAKI_LOGE(session->log, "check_candidates: Request ID received:");
@@ -4759,7 +4754,7 @@ static ChiakiErrorCode check_candidates(
             selected_candidate = candidate;
             if (connect(selected_sock, (struct sockaddr *)&addrs[i], lens[i]) < 0)
             {
-                CHIAKI_LOGE(session->log, "check_candidates: Connecting socket failed for %s:%d with error " CHIAKI_SOCKET_ERROR_FMT, selected_candidate->addr, selected_candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+                CHIAKI_LOGE(session->log, "check_candidates: Connecting socket to selected candidate failed with error " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                 err = CHIAKI_ERR_NETWORK;
                 goto cleanup_sockets;
             }
@@ -4771,7 +4766,7 @@ static ChiakiErrorCode check_candidates(
         {
             if (sendto(candidate_sock, (CHIAKI_SOCKET_BUF_TYPE) request_buf[responses], sizeof(request_buf[responses]), 0, (struct sockaddr *)&addrs[i], lens[i]) < 0)
             {
-                CHIAKI_LOGE(session->log, "check_candidates: Sending request failed for %s:%d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+                CHIAKI_LOGE(session->log, "check_candidates: Sending request to candidate failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                 err = CHIAKI_ERR_NETWORK;
                     continue;
             }
@@ -4945,7 +4940,7 @@ static ChiakiErrorCode send_response_ps(Session *session, uint8_t *req, chiaki_s
         {
             if(inet_pton(AF_INET, candidate->addr, console_addr) <= 0)
             {
-                CHIAKI_LOGE(session->log, "%s: inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT "\n", candidate->addr, CHIAKI_SOCKET_ERROR_VALUE);
+                CHIAKI_LOGE(session->log, "Candidate inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                 return CHIAKI_ERR_INVALID_DATA;
             }
         }
@@ -4953,7 +4948,7 @@ static ChiakiErrorCode send_response_ps(Session *session, uint8_t *req, chiaki_s
         {
             if(inet_pton(AF_INET6, candidate->addr, console_addr) <= 0)
             {
-                CHIAKI_LOGE(session->log, "%s: inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT "\n", candidate->addr, CHIAKI_SOCKET_ERROR_VALUE);
+                CHIAKI_LOGE(session->log, "Candidate inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                 return CHIAKI_ERR_INVALID_DATA;
             }
         }
@@ -4966,10 +4961,10 @@ static ChiakiErrorCode send_response_ps(Session *session, uint8_t *req, chiaki_s
 
         if (send(*sock, (CHIAKI_SOCKET_BUF_TYPE) confirm_buf, sizeof(confirm_buf), 0) < 0)
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Sending confirmation failed for %s:%d with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+            CHIAKI_LOGE(session->log, "check_candidates: Sending confirmation to candidate failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
             return CHIAKI_ERR_NETWORK;
         }
-        CHIAKI_LOGI(session->log, "Sent response to %s:%d", candidate->addr, candidate->port);
+        CHIAKI_LOGI(session->log, "Sent response to candidate");
         return CHIAKI_ERR_SUCCESS;
 }
 
@@ -4998,7 +4993,7 @@ static ChiakiErrorCode send_responseto_ps(Session *session, uint8_t *req, chiaki
         {
             if(inet_pton(AF_INET, candidate->addr, console_addr) <= 0)
             {
-                CHIAKI_LOGE(session->log, "%s: inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT "\n", candidate->addr, CHIAKI_SOCKET_ERROR_VALUE);
+                CHIAKI_LOGE(session->log, "Candidate inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                 return CHIAKI_ERR_INVALID_DATA;
             }
         }
@@ -5006,7 +5001,7 @@ static ChiakiErrorCode send_responseto_ps(Session *session, uint8_t *req, chiaki
         {
             if(inet_pton(AF_INET6, candidate->addr, console_addr) <= 0)
             {
-                CHIAKI_LOGE(session->log, "%s: inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT "\n", candidate->addr, CHIAKI_SOCKET_ERROR_VALUE);
+                CHIAKI_LOGE(session->log, "Candidate inet_pton failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
                 return CHIAKI_ERR_INVALID_DATA;
             }
         }
@@ -5019,10 +5014,10 @@ static ChiakiErrorCode send_responseto_ps(Session *session, uint8_t *req, chiaki
 
         if (sendto(*sock, (CHIAKI_SOCKET_BUF_TYPE) confirm_buf, sizeof(confirm_buf), 0, addr, len) < 0)
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Sending confirmation failed for %s:%d with error: %s", candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+            CHIAKI_LOGE(session->log, "check_candidates: Sending confirmation to candidate failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
             return CHIAKI_ERR_NETWORK;
         }
-        CHIAKI_LOGI(session->log, "Sent response to %s:%d", candidate->addr, candidate->port);
+        CHIAKI_LOGI(session->log, "Sent response to candidate");
         return CHIAKI_ERR_SUCCESS;
 }
 
@@ -5053,12 +5048,12 @@ static ChiakiErrorCode receive_request_send_response_ps(Session *session, chiaki
         len = recv(*sock, (CHIAKI_SOCKET_BUF_TYPE) req, sizeof(req), 0);
         if (len < 0)
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Receiving response from %s:%d failed with error: " CHIAKI_SOCKET_ERROR_FMT, candidate->addr, candidate->port, CHIAKI_SOCKET_ERROR_VALUE);
+            CHIAKI_LOGE(session->log, "check_candidates: Receiving response from candidate failed with error: " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
             continue;
         }
         if (len != sizeof(req))
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Received request of unexpected size %zd from %s:%d", len, candidate->addr, candidate->port);
+            CHIAKI_LOGE(session->log, "check_candidates: Received request of unexpected size %zd from candidate", len);
             return CHIAKI_ERR_NETWORK;
         }
         uint32_t msg_type = ntohl(*(uint32_t*)(req));
@@ -5069,7 +5064,7 @@ static ChiakiErrorCode receive_request_send_response_ps(Session *session, chiaki
         }
         else if(msg_type != MSG_TYPE_REQ)
         {
-            CHIAKI_LOGE(session->log, "check_candidates: Received response of unexpected type %"PRIu32" from %s:%d", msg_type, candidate->addr, candidate->port);
+            CHIAKI_LOGE(session->log, "check_candidates: Received response of unexpected type %"PRIu32" from candidate", msg_type);
             chiaki_log_hexdump(session->log, CHIAKI_LOG_ERROR, req, 88);
             err = CHIAKI_ERR_UNKNOWN;
             return err;
@@ -6205,10 +6200,6 @@ static void print_candidate(ChiakiLog *log, Candidate *candidate)
             CHIAKI_LOGV(log, "--------------CANDIDATE TYPE UNKNOWN--------------");
             break;    
     }
-    CHIAKI_LOGV(log, "Address: %s", candidate->addr);
-    CHIAKI_LOGV(log, "Mapped Address: %s", candidate->addr_mapped);
-    CHIAKI_LOGV(log, "Port: %u", candidate->port);
-    CHIAKI_LOGV(log, "Mapped Port: %u", candidate->port_mapped);
 }
 
 /**

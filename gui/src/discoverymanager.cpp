@@ -370,7 +370,7 @@ void DiscoveryManager::UpdateManualServices()
 		ChiakiErrorCode err = chiaki_discovery_service_init(&s->service, &options, &log);
 		if(err != CHIAKI_ERR_SUCCESS)
 		{
-			CHIAKI_LOGE(&log, "DiscoveryManager failed to init manual discovery service for host: %s with error %s", qPrintable(host), chiaki_error_string(err));
+			CHIAKI_LOGE(&log, "DiscoveryManager failed to init manual discovery service with error %s", chiaki_error_string(err));
 			manual_services.remove(host);
 			continue;
 		}

@@ -812,7 +812,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 				memcpy(session->connect_info.hostname, "unknown", 8);
 			}
 
-			CHIAKI_LOGI(session->log, "Trying to request session from %s:%d", session->connect_info.hostname, SESSION_PORT);
+			CHIAKI_LOGI(session->log, "Trying to request session from console.");
 
 			session_sock = socket(ai->ai_family, SOCK_STREAM, 0);
 			if(CHIAKI_SOCKET_IS_INVALID(session_sock))
@@ -881,7 +881,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 			return CHIAKI_ERR_NETWORK;
 		}
 		else
-			CHIAKI_LOGI(session->log, "Connected to %s:%d", session->connect_info.hostname, SESSION_PORT);
+			CHIAKI_LOGI(session->log, "Connected to console.");
 	}
 
 	static const char session_request_fmt[] =
@@ -1108,7 +1108,7 @@ static void regist_cb(ChiakiRegistEvent *event, void *user)
 	switch(event->type)
 	{
 		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS:
-			CHIAKI_LOGI(session->log, "%s successfully registered for Remote Play", event->registered_host->server_nickname);
+			CHIAKI_LOGI(session->log, "Console successfully registered for Remote Play.");
 			if(session->auto_regist)
 			{
 				ChiakiEvent event_auto_regist = { 0 };

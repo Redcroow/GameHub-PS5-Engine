@@ -75,7 +75,7 @@ static bool stun_get_external_address(ChiakiLog *log, char *address, uint16_t *p
                 return false;
             if (stun_get_external_address_from_server(log, &passed_servers[i], address, port, sock, ipv4))
                 return true;
-            CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
+            CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
             // Only try 1 IPV6 server
             if(!ipv4)
             {
@@ -101,7 +101,7 @@ static bool stun_get_external_address(ChiakiLog *log, char *address, uint16_t *p
             if (stun_get_external_address_from_server(log, &STUN_SERVERS[i], address, port, sock, ipv4)) {
                 return true;
             }
-            CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+            CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
             // Only try 1 IPV6 server
             if(!ipv4)
                 break;
@@ -144,27 +144,27 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
                 if(CHIAKI_SOCKET_IS_INVALID(*sock))
                     break;
                 if (!stun_get_external_address_from_server(log, &passed_servers[i], addr1, &port1, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
                 else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
             }
             else if(port2 == 0)
             {
                 if(CHIAKI_SOCKET_IS_INVALID(*sock))
                     break;
                 if (!stun_get_external_address_from_server(log, &passed_servers[i], addr2, &port2, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
                 else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
             }
             else if(port3 == 0)
             {
                 if(CHIAKI_SOCKET_IS_INVALID(*sock))
                     break;
                 if (!stun_get_external_address_from_server(log, &passed_servers[i], addr3, &port3, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
                 else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
             }
             else if(port4 == 0)
             {
@@ -172,11 +172,11 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
                     break;
                 if (stun_get_external_address_from_server(log, &passed_servers[i], addr4, &port4, sock, true))
                 {
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
                     break;
                 }
                 else
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", passed_servers[i].host, passed_servers[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
             }
         }
     }
@@ -198,27 +198,27 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
                 if(CHIAKI_SOCKET_IS_INVALID(*sock))
                     break;
                 if (!stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr1, &port1, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
                 else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
             }
             else if(port2 == 0)
             {
                 if(CHIAKI_SOCKET_IS_INVALID(*sock))
                     break;
                 if (!stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr2, &port2, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
                 else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
             }
             else if(port3 == 0)
             {
                 if(CHIAKI_SOCKET_IS_INVALID(*sock))
                     break;
                 if (!stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr3, &port3, sock, true))
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
                 else
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
             }
             else if(port4 == 0)
             {
@@ -226,11 +226,11 @@ CHIAKI_EXPORT bool stun_port_allocation_test(ChiakiLog *log, char *address, uint
                     break;
                 if (stun_get_external_address_from_server(log, &STUN_SERVERS[i], addr4, &port4, sock, true))
                 {
-                    CHIAKI_LOGV(log, "Got response from STUN server %s:%d", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGV(log, "Got response from STUN server.");
                     break;
                 }
                 else
-                    CHIAKI_LOGW(log, "Failed to get external address from %s:%d, retrying with another STUN server...", STUN_SERVERS[i].host, STUN_SERVERS[i].port);
+                    CHIAKI_LOGW(log, "Failed to get external address, retrying with another STUN server...");
             }
         }
     }
@@ -482,7 +482,7 @@ static bool stun_get_external_address_from_server(ChiakiLog *log, StunServer *se
     sprintf(server_service, "%d", server->port);
     hints.ai_socktype = SOCK_DGRAM;
     if (getaddrinfo(server->host, server_service, &hints, &resolved) != 0) {
-        CHIAKI_LOGE(log, "remote/stun.h: Failed to resolve STUN server '%s', error was " CHIAKI_SOCKET_ERROR_FMT, server->host, CHIAKI_SOCKET_ERROR_VALUE);
+        CHIAKI_LOGE(log, "remote/stun.h: Failed to resolve STUN server, error was " CHIAKI_SOCKET_ERROR_FMT, CHIAKI_SOCKET_ERROR_VALUE);
         return false;
     }
     server_addr = resolved->ai_addr;

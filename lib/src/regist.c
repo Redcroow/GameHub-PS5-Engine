@@ -313,7 +313,7 @@ static void *regist_thread_func(void *user)
 		int r = getaddrinfo(regist->info.host, NULL, &hints, &addrinfos);
 		if(r != 0)
 		{
-			CHIAKI_LOGE(regist->log, "Regist failed to getaddrinfo on %s", regist->info.host);
+			CHIAKI_LOGE(regist->log, "Regist failed to resolve console address.");
 			goto fail;
 		}
 
@@ -346,7 +346,7 @@ static void *regist_thread_func(void *user)
 				CHIAKI_LOGE(regist->log, "Regist eventually failed to connect for request");
 			goto fail_addrinfos;
 		}
-		CHIAKI_LOGI(regist->log, "Regist connected to %s, sending request", regist->info.host);
+		CHIAKI_LOGI(regist->log, "Regist connected to console, sending request.");
 	}
 	if(!psn)
 	{
@@ -520,9 +520,7 @@ static ChiakiErrorCode regist_search(ChiakiRegist *regist, struct addrinfo *addr
 
 		if(n >= res_size && !memcmp(buf, res, res_size))
 		{
-			char addr[64];
-			const char *addr_str = sockaddr_str(recv_addr, addr, sizeof(addr));
-			CHIAKI_LOGI(regist->log, "Regist received search response from %s", addr_str ? addr_str : "");
+			CHIAKI_LOGI(regist->log, "Regist received search response.");
 			break;
 		}
 	}

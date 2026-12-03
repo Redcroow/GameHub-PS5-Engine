@@ -53,3 +53,19 @@ target_link_libraries(gamehub-hexdump-test
 
 add_test(NAME gamehub-hexdump
          COMMAND gamehub-hexdump-test)
+
+# GameHub native logging filter tests.
+add_executable(gamehub-log-filter-test
+    gamehub_log_filter_test.c
+)
+
+target_link_libraries(gamehub-log-filter-test
+    PRIVATE chiaki-lib
+)
+
+add_test(NAME gamehub-log-filter
+         COMMAND gamehub-log-filter-test)
+
+set_tests_properties(gamehub-log-filter PROPERTIES
+    FAIL_REGULAR_EXPRESSION "FAKE_NATIVE_SECRET;DROP_TEST_MESSAGE"
+)

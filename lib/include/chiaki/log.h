@@ -4,6 +4,7 @@
 #define CHIAKI_LOG_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 #include "common.h"
@@ -25,6 +26,32 @@ typedef enum {
 CHIAKI_EXPORT char chiaki_log_level_char(ChiakiLogLevel level);
 
 typedef void (*ChiakiLogCb)(ChiakiLogLevel level, const char *msg, void *user);
+
+/**
+ * GameHub synchronous log filtering interface.
+ *
+ * The filter must invoke the destination synchronously
+ * with a sanitized message, or discard the message.
+ *
+ * Message pointers must not be retained after the call.
+ * The filter must not recursively invoke chiaki_log().
+ */
+typedef void (*ChiakiLogFilter)(
+    ChiakiLogLevel level,
+    const char *msg,
+    ChiakiLogCb destination,
+    void *user
+);
+
+/**
+ * Install the process-wide filter once, before starting
+ * logging threads. Concurrent installation is unsupported.
+ * The filter cannot be replaced or removed.
+ */
+CHIAKI_EXPORT bool chiaki_log_install_filter(
+    ChiakiLogFilter filter
+);
+
 
 typedef struct chiaki_log_t
 {

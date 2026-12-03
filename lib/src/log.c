@@ -6,6 +6,20 @@
 #include <stdarg.h>
 #include <string.h>
 
+// GameHub: installed once during process startup.
+static ChiakiLogFilter gamehub_log_filter = NULL;
+
+CHIAKI_EXPORT bool chiaki_log_install_filter(
+    ChiakiLogFilter filter
+)
+{
+    if(!filter || gamehub_log_filter)
+        return false;
+
+    gamehub_log_filter = filter;
+    return true;
+}
+
 CHIAKI_EXPORT char chiaki_log_level_char(ChiakiLogLevel level)
 {
 	switch(level)
@@ -101,7 +115,16 @@ CHIAKI_EXPORT void chiaki_log(ChiakiLog *log, ChiakiLogLevel level, const char *
 
 	ChiakiLogCb cb = log && log->cb ? log->cb : chiaki_log_cb_print;
 	void *user = log ? log->user : NULL;
-	cb(level, msg, user);
+	// Once installed, the filter owns message delivery.
+	// Never fall back to the original message.
+	if(gamehub_log_filter)
+	{
+		gamehub_log_filter(level, msg, cb, user);
+	}
+	else
+	{
+		cb(level, msg, user);
+	}
 
 	if(msg != buf)
 		free(msg);

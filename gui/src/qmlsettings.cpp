@@ -1835,7 +1835,13 @@ QString QmlSettings::stringForStreamMenuShortcut() const
 
 void QmlSettings::deleteRegisteredHost(int index)
 {
-    settings->RemoveRegisteredHost(settings->GetRegisteredHosts().value(index).GetServerMAC());
+    const auto hosts = settings->GetRegisteredHosts();
+
+    if(index < 0 || index >= hosts.size())
+        return;
+
+    if(!settings->RemoveRegisteredHost(hosts.at(index).GetServerMAC()))
+        qWarning("Failed to persist console dissociation.");
 }
 
 void QmlSettings::refreshAudioDevices()

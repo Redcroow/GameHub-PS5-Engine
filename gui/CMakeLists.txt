@@ -215,6 +215,27 @@ install(FILES io.github.streetpea.Chiaki4deck.appdata.xml DESTINATION share/meta
 if(CHIAKI_ENABLE_TESTS)
     find_package(Qt6 REQUIRED COMPONENTS Network)
 
+    add_executable(gamehub-console-dissociation-test
+        tests/console_dissociation_test.cpp
+        include/settings.h
+        src/settings.cpp
+        include/host.h
+        src/host.cpp
+    )
+
+    target_include_directories(gamehub-console-dissociation-test
+        PRIVATE include
+    )
+
+    target_link_libraries(gamehub-console-dissociation-test
+        PRIVATE
+        Qt::Core
+        Qt::Gui
+        chiaki-lib
+        SDL2::SDL2
+        PkgConfig::LIBPLACEBO
+    )
+
     add_executable(gamehub-psn-error-test
         tests/psn_error_test.cpp
         include/psnaccountid.h

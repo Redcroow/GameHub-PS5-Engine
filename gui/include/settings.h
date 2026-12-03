@@ -214,6 +214,7 @@ class Settings : public QObject
 
 		void LoadRegisteredHosts(QSettings *qsettings = nullptr);
 		void SaveRegisteredHosts(QSettings *qsettings = nullptr);
+                void RebuildRegisteredHostIndexes();
 
 		void LoadHiddenHosts(QSettings *qsettings = nullptr);
 		void SaveHiddenHosts(QSettings *qsettings = nullptr);
@@ -704,7 +705,7 @@ class Settings : public QObject
 
 		QList<RegisteredHost> GetRegisteredHosts() const			{ return registered_hosts.values(); }
 		void AddRegisteredHost(const RegisteredHost &host);
-		void RemoveRegisteredHost(const HostMAC &mac);
+		bool RemoveRegisteredHost(const HostMAC &mac);
 		bool GetRegisteredHostRegistered(const HostMAC &mac) const	{ return registered_hosts.contains(mac); }
 		RegisteredHost GetRegisteredHost(const HostMAC &mac) const	{ return registered_hosts[mac]; }
 		QList<HiddenHost> GetHiddenHosts() const 					{ return hidden_hosts.values(); }

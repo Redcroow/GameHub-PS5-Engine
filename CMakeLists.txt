@@ -280,6 +280,14 @@ endif()
 
 if(CHIAKI_ENABLE_TESTS)
 	enable_testing()
+    if(TARGET gamehub-console-dissociation-test)
+        add_test(NAME gamehub-console-dissociation
+                 COMMAND gamehub-console-dissociation-test)
+
+        set_tests_properties(gamehub-console-dissociation
+            PROPERTIES TIMEOUT 60)
+    endif()
+
     if(TARGET gamehub-psn-error-test)
         add_test(NAME gamehub-psn-errors
                  COMMAND gamehub-psn-error-test)

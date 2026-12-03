@@ -2065,56 +2065,125 @@ void Settings::DeleteProfile(QString profile)
 
 void Settings::LoadRegisteredHosts(QSettings *qsettings)
 {
-	if(!qsettings)
-		qsettings = &settings;
-	registered_hosts.clear();
-	nickname_registered_hosts.clear();
-	ps4s_registered = 0;
+        if(!qsettings)
+                qsettings = &settings;
 
-	int count = qsettings->beginReadArray("registered_hosts");
-	for(int i=0; i<count; i++)
-	{
-		qsettings->setArrayIndex(i);
-		RegisteredHost host = RegisteredHost::LoadFromSettings(qsettings);
-		registered_hosts[host.GetServerMAC()] = host;
-		nickname_registered_hosts[host.GetServerNickname()] = host;
-		if(!chiaki_target_is_ps5(host.GetTarget()))
-			ps4s_registered++;
-	}
-	qsettings->endArray();
-	emit RegisteredHostsUpdated();
+        registered_hosts.clear();
+
+        int count = qsettings->beginReadArray("registered_hosts");
+        for(int i = 0; i < count; i++)
+        {
+                qsettings->setArrayIndex(i);
+                RegisteredHost host = RegisteredHost::LoadFromSettings(qsettings);
+                registered_hosts[host.GetServerMAC()] = host;
+        }
+        qsettings->endArray();
+
+        RebuildRegisteredHostIndexes();
+        emit RegisteredHostsUpdated();
+}
+
+void Settings::RebuildRegisteredHostIndexes()
+{
+        nickname_registered_hosts.clear();
+        ps4s_registered = 0;
+
+        for(const auto &host : registered_hosts)
+        {
+                nickname_registered_hosts[host.GetServerNickname()] = host;
+
+                if(!chiaki_target_is_ps5(host.GetTarget()))
+                        ps4s_registered++;
+        }
 }
 
 void Settings::SaveRegisteredHosts(QSettings *qsettings)
 {
-	if(!qsettings)
-		qsettings = &settings;
-	qsettings->beginWriteArray("registered_hosts");
-	int i=0;
-	for(const auto &host : registered_hosts)
-	{
-		qsettings->setArrayIndex(i);
-		host.SaveToSettings(qsettings);
-		i++;
-	}
-	qsettings->endArray();
+        if(!qsettings)
+                qsettings = &settings;
+
+        // Remove stale entries before rewriting the array.
+        qsettings->remove("registered_hosts");
+
+        qsettings->beginWriteArray(
+                "registered_hosts", registered_hosts.size());
+
+        int i = 0;
+
+        for(const auto &host : registered_hosts)
+        {
+                qsettings->setArrayIndex(i++);
+                host.SaveToSettings(qsettings);
+        }
+
+        qsettings->endArray();
 }
 
 void Settings::AddRegisteredHost(const RegisteredHost &host)
 {
-	registered_hosts[host.GetServerMAC()] = host;
-	nickname_registered_hosts[host.GetServerNickname()] = host;
-	SaveRegisteredHosts();
-	emit RegisteredHostsUpdated();
+        registered_hosts[host.GetServerMAC()] = host;
+
+        RebuildRegisteredHostIndexes();
+        SaveRegisteredHosts();
+
+        emit RegisteredHostsUpdated();
 }
 
-void Settings::RemoveRegisteredHost(const HostMAC &mac)
+bool Settings::RemoveRegisteredHost(const HostMAC &mac)
 {
-	if(!registered_hosts.contains(mac))
-		return;
-	registered_hosts.remove(mac);
-	SaveRegisteredHosts();
-	emit RegisteredHostsUpdated();
+        if(!registered_hosts.contains(mac))
+        {
+                settings.sync();
+                return settings.status() == QSettings::NoError;
+        }
+
+        const QByteArray removed_mac(
+                reinterpret_cast<const char *>(mac.GetMAC()), 6);
+
+        registered_hosts.remove(mac);
+        RebuildRegisteredHostIndexes();
+
+        // Clear automatic connection to the removed console.
+        if(settings.value("settings/auto_connect_mac").toByteArray()
+                == removed_mac)
+        {
+                settings.remove("settings/auto_connect_mac");
+                SetAutomaticConnect(false);
+        }
+
+        // Preserve manually entered addresses but detach their credentials.
+        bool manual_hosts_changed = false;
+
+        for(auto it = manual_hosts.begin(); it != manual_hosts.end(); ++it)
+        {
+                if(it.value().GetMAC() == mac)
+                {
+                        it.value() = ManualHost(
+                                it.value().GetID(),
+                                it.value().GetHost(),
+                                false,
+                                HostMAC());
+
+                        manual_hosts_changed = true;
+                }
+        }
+
+        SaveRegisteredHosts();
+
+        if(manual_hosts_changed)
+                SaveManualHosts();
+
+        settings.sync();
+
+        const bool persisted =
+                settings.status() == QSettings::NoError;
+
+        if(manual_hosts_changed)
+                emit ManualHostsUpdated();
+
+        emit RegisteredHostsUpdated();
+
+        return persisted;
 }
 
 void Settings::LoadHiddenHosts(QSettings *qsettings)

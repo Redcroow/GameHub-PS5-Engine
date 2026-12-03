@@ -26,8 +26,6 @@ bool chiaki_aia_path_completes(
 	const uint8_t *const *roots, const size_t *root_lens, size_t root_count,
 	ChiakiLog *log);
 
-char *chiaki_aia_cert_describe(const uint8_t *der, size_t der_len);
-
 bool chiaki_aia_verified_pem(
 	const uint8_t *leaf_der, size_t leaf_len,
 	const uint8_t *const *candidates, const size_t *candidate_lens, size_t candidate_count,

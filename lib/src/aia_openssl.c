@@ -354,22 +354,3 @@ bool chiaki_aia_peek_leaf(const char *host, uint8_t **der_out, size_t *der_len_o
 	curl_easy_cleanup(curl);
 	return ok;
 }
-
-char *chiaki_aia_cert_describe(const uint8_t *der, size_t der_len)
-{
-	X509 *cert = aia_der_to_x509(der, der_len);
-	if(!cert)
-		return NULL;
-
-	char subject[256] = { 0 };
-	char issuer[256] = { 0 };
-	X509_NAME_oneline(X509_get_subject_name(cert), subject, (int)sizeof(subject) - 1);
-	X509_NAME_oneline(X509_get_issuer_name(cert), issuer, (int)sizeof(issuer) - 1);
-	X509_free(cert);
-
-	size_t len = strlen(subject) + strlen(issuer) + 32;
-	char *out = (char *)malloc(len);
-	if(out)
-		snprintf(out, len, "%s (issued by %s)", subject, issuer);
-	return out;
-}

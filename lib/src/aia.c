@@ -245,9 +245,7 @@ static ChiakiErrorCode aia_recover_with_store(
 	size_t current_len = leaf_len;
 	bool complete = false;
 
-	char *leaf_desc = chiaki_aia_cert_describe(leaf_der, leaf_len);
-	CHIAKI_LOGI(log, "aia: walking from %s", leaf_desc ? leaf_desc : "(unreadable certificate)");
-	free(leaf_desc);
+	CHIAKI_LOGI(log, "aia: starting certificate chain recovery");
 
 	for(size_t hop = 0; hop <= AIA_MAX_HOPS; hop++)
 	{
@@ -288,9 +286,7 @@ static ChiakiErrorCode aia_recover_with_store(
 			break;
 		}
 
-		char *desc = chiaki_aia_cert_describe(der, der_len);
-		CHIAKI_LOGI(log, "aia:   hop %zu -> %s", hop + 1, desc ? desc : "(unreadable certificate)");
-		free(desc);
+		CHIAKI_LOGI(log, "aia: issuer %zu retrieved", hop + 1);
 
 		found[found_count] = der;
 		found_lens[found_count] = der_len;

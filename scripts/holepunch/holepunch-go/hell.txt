@@ -1,4 +1,3 @@
-./holepunch-test xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx                                                          255 ✘  17s   mkdocs-venv  
 libchiaki UDP Holepunching Test
 Using OAuth token: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 >> Found 1 devices

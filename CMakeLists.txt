@@ -285,6 +285,18 @@ if(CHIAKI_ENABLE_TESTS)
                  COMMAND gamehub-psn-error-test)
     endif()
 
+    if(TARGET gamehub-sdl-log-test)
+        add_test(NAME gamehub-sdl-logs
+                 COMMAND gamehub-sdl-log-test)
+
+        set_tests_properties(gamehub-sdl-logs
+            PROPERTIES
+            TIMEOUT 60
+            FAIL_REGULAR_EXPRESSION
+            "FAKE_SDL_;192[.]0[.]2[.]124"
+        )
+    endif()
+
     if(TARGET gamehub-ffmpeg-log-test)
         add_test(NAME gamehub-ffmpeg-logs
                  COMMAND gamehub-ffmpeg-log-test)

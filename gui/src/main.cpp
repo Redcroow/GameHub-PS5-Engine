@@ -17,6 +17,7 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <QSettings>
 #include <logsanitizer.h>
 #include <ffmpeglogadapter.h>
+#include <sdllogadapter.h>
 #include <streamsession.h>
 #include <settings.h>
 #include <host.h>
@@ -81,6 +82,7 @@ int real_main(int argc, char *argv[])
     }
 
     GameHub::InstallFfmpegLogAdapter();
+    GameHub::InstallSdlLogAdapter();
 
 	qRegisterMetaType<DiscoveryHost>();
 	qRegisterMetaType<RegisteredHost>();
@@ -194,7 +196,7 @@ int real_main(int argc, char *argv[])
 
 	if(SDL_Init(SDL_INIT_AUDIO) < 0)
 	{
-		fprintf(stderr, "SDL Audio init failed: %s\n", SDL_GetError());
+		fprintf(stderr, "SDL Audio initialization failed.\n");
 		return 1;
 	}
 

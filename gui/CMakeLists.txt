@@ -118,6 +118,21 @@ target_link_libraries(gamehub-ffmpeg-logs
     PRIVATE FFMPEG::avutil
 )
 
+# GameHub SDL logging adapter.
+add_library(gamehub-sdl-logs STATIC
+    include/sdllogadapter.h
+    src/sdllogadapter.cpp
+)
+
+target_include_directories(gamehub-sdl-logs
+    PUBLIC include
+)
+
+target_link_libraries(gamehub-sdl-logs
+    PUBLIC chiaki-lib
+    PRIVATE SDL2::SDL2
+)
+
 add_executable(chiaki WIN32
 		${RESOURCE_FILES}
 		${SOURCE_FILES}
@@ -132,6 +147,7 @@ target_link_libraries(chiaki
     chiaki-lib
     gamehub-log-sanitizer
     gamehub-ffmpeg-logs
+    gamehub-sdl-logs
 )
 if(CHIAKI_ENABLE_CLI)
 	add_definitions(-DCHIAKI_ENABLE_CLI)
@@ -278,6 +294,22 @@ if(CHIAKI_ENABLE_TESTS)
         gamehub-log-sanitizer
         gamehub-ffmpeg-logs
         FFMPEG::avutil
+        Threads::Threads
+    )
+endif()
+
+# GameHub SDL log protection tests.
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-sdl-log-test
+        tests/sdl_log_test.cpp
+    )
+
+    target_link_libraries(gamehub-sdl-log-test
+        PRIVATE
+        Qt::Core
+        gamehub-log-sanitizer
+        gamehub-sdl-logs
+        SDL2::SDL2
         Threads::Threads
     )
 endif()

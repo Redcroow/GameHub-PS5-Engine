@@ -230,11 +230,7 @@ class Settings : public QObject
 	public:
 		explicit Settings(const QString &conf, QObject *parent = nullptr);
 
-		void ExportSettings(QString filepath);
-		void ImportSettings(QString filepath);
 
-		void ExportPlaceboSettings(QString filepath);
-		void ImportPlaceboSettings(QString filepath);
 
 		QMap<QString, QString> GetPlaceboValues();
 

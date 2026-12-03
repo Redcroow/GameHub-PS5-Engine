@@ -110,6 +110,8 @@ DialogView {
 
                     C.Button {
                         id: openwebpage
+                        firstInFocusChain: visible
+                        lastInFocusChain: visible
                         text: qsTr("Open Documentation")
                         onClicked: {
                             options_url = Chiaki.openPlaceboOptionsLink()
@@ -132,43 +134,14 @@ DialogView {
 
                     C.Button {
                         id: copyUrl
+                        firstInFocusChain: visible
+                        lastInFocusChain: visible
                         text: qsTr("Click to Re-Copy URL")
                         onClicked: {
                             openurl.selectAll()
                             openurl.copy()
                         }
                         visible: options_url
-                    }
-
-                    Label {
-                        text: qsTr("Export Render Settings to File")
-                    }
-
-                    C.Button {
-                        id: exportButton
-                        text: qsTr("Export")
-                        onClicked: {
-                            Chiaki.settings.exportPlaceboSettings();
-                        }
-                        Material.roundedScale: Material.SmallScale
-                        KeyNavigation.down: importButton
-                        KeyNavigation.right: importButton
-                    }
-
-                    Label {
-                        text: qsTr("Import Render Settings from File")
-                    }
-
-                    C.Button {
-                        id: importButton
-                        lastInFocusChain: true
-                        text: qsTr("Import")
-                        onClicked: {
-                            Chiaki.settings.importPlaceboSettings();
-                        }
-                        Material.roundedScale: Material.SmallScale
-                        KeyNavigation.up: exportButton
-                        KeyNavigation.left: exportButton
                     }
                 }
             }

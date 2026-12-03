@@ -287,48 +287,8 @@ Settings::Settings(const QString &conf, QObject *parent) : QObject(parent),
 	MigrateLegacyFrameMixerSetting(&settings, &placebo_settings, &profiles);
 }
 
-void Settings::ExportSettings(QString filepath)
-{
-	// append ini if not already added
-	QFileInfo info(filepath);
-	if(info.suffix().isEmpty())
-		filepath += ".ini";
-	QFile file(filepath);
-	file.open(QIODevice::ReadWrite);
-	file.close();
-	QSettings settings_backup(filepath, QSettings::IniFormat);
-	SaveRegisteredHosts(&settings_backup);
-	SaveHiddenHosts(&settings_backup);
-	SaveManualHosts(&settings_backup);
-	SaveControllerMappings(&settings_backup);
-    QStringList keys = settings.allKeys();
-    for( QStringList::iterator i = keys.begin(); i != keys.end(); i++ )
-    {
-        settings_backup.setValue( *i, settings.value( *i ) );
-    }
-	// set hw decoder to auto since it's recommended and a platform specific decoder could cause a crash if imported on another platform
-	settings_backup.setValue("settings/hw_decoder", "auto");
-	settings_backup.setValue("settings/this_profile", GetCurrentProfile());
-}
 
 
-void Settings::ExportPlaceboSettings(QString filepath)
-{
-	// append ini if not already added
-	QFileInfo info(filepath);
-	if(info.suffix().isEmpty())
-		filepath += ".ini";
-	// create file if it doesn't exist
-	QFile file(filepath);
-	file.open(QIODevice::ReadWrite);
-	file.close();
-	QSettings settings_backup(filepath, QSettings::IniFormat);
-    QStringList keys = placebo_settings.allKeys();
-    for( QStringList::iterator i = keys.begin(); i != keys.end(); i++ )
-    {
-        settings_backup.setValue( *i, placebo_settings.value( *i ) );
-    }
-}
 
 QMap<QString, QString> Settings::GetPlaceboValues()
 {
@@ -344,58 +304,7 @@ QMap<QString, QString> Settings::GetPlaceboValues()
 	return placeboMap;
 }
 
-void Settings::ImportSettings(QString filepath)
-{
-	QSettings settings_backup(filepath, QSettings::IniFormat);
-	LoadRegisteredHosts(&settings_backup);
-	LoadHiddenHosts(&settings_backup);
-	LoadManualHosts(&settings_backup);
-	LoadControllerMappings(&settings_backup);
-	QString profile = settings_backup.value("settings/this_profile").toString();
-	if(profile.isEmpty())
-	{
-		settings.clear();
-		SaveRegisteredHosts();
-		SaveHiddenHosts();
-		SaveManualHosts();
-		SaveControllerMappings();
-		QStringList keys = settings_backup.allKeys();
-		for( QStringList::iterator i = keys.begin(); i != keys.end(); i++ )
-		{
-			settings.setValue( *i, settings_backup.value( *i ) );
-		}
-		MigrateLegacyFrameMixerSetting(&settings, &placebo_settings, nullptr, true);
-		SetCurrentProfile(std::move(profile));
-	}
-	else
-	{
-		QSettings profile_settings(QSettings::IniFormat, QSettings::UserScope, QCoreApplication::organizationName(), QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), profile));
-		profile_settings.clear();
-		SaveRegisteredHosts(&profile_settings);
-		SaveHiddenHosts(&profile_settings);
-		SaveManualHosts(&profile_settings);
-		SaveControllerMappings(&profile_settings);
-		QStringList keys = settings_backup.allKeys();
-		for( QStringList::iterator i = keys.begin(); i != keys.end(); i++ )
-		{
-			profile_settings.setValue( *i, settings_backup.value( *i ) );
-		}
-		MigrateLegacyFrameMixerSetting(&profile_settings, &placebo_settings, nullptr, true);
-		SetCurrentProfile(std::move(profile));
-	}
-}
 
-void Settings::ImportPlaceboSettings(QString filepath)
-{
-	QSettings settings_backup(filepath, QSettings::IniFormat);
-	placebo_settings.clear();
-	QStringList keys = settings_backup.allKeys();
-	for( QStringList::iterator i = keys.begin(); i != keys.end(); i++ )
-	{
-		placebo_settings.setValue( *i, settings_backup.value( *i ) );
-	}
-	MigrateLegacyFrameMixerSetting(&settings, &placebo_settings, nullptr, true);
-}
 
 uint32_t Settings::GetLogLevelMask()
 {

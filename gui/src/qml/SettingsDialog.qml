@@ -3032,23 +3032,7 @@ DialogView {
                             Material.roundedScale: Material.SmallScale
                         }
 
-                    C.Button {
-                        id: exportButton
-                        text: qsTr("Export settings to file")
-                        onClicked: {
-                            Chiaki.settings.exportSettings();
-                        }
-                        Material.roundedScale: Material.SmallScale
-                    }
 
-                    C.Button {
-                        id: importButton
-                        text: qsTr("Import settings from file")
-                        onClicked: {
-                            Chiaki.settings.importSettings();
-                        }
-                        Material.roundedScale: Material.SmallScale
-                    }
 
                     C.Button {
                         id: aboutButton

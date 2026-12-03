@@ -88,6 +88,20 @@ elseif(WIN32)
 	)
 endif()
 
+# GameHub shared log sanitization module.
+add_library(gamehub-log-sanitizer STATIC
+    include/logsanitizer.h
+    src/logsanitizer.cpp
+)
+
+target_include_directories(gamehub-log-sanitizer
+    PUBLIC include
+)
+
+target_link_libraries(gamehub-log-sanitizer
+    PUBLIC Qt::Core
+)
+
 add_executable(chiaki WIN32
 		${RESOURCE_FILES}
 		${SOURCE_FILES}
@@ -98,7 +112,7 @@ add_library(placebo-libav-impl src/libav_impl.c)
 target_link_libraries(placebo-libav-impl PkgConfig::LIBPLACEBO FFMPEG::avcodec FFMPEG::avutil FFMPEG::avformat)
 target_link_libraries(chiaki PkgConfig::LIBPLACEBO placebo-libav-impl)
 
-target_link_libraries(chiaki chiaki-lib)
+target_link_libraries(chiaki chiaki-lib gamehub-log-sanitizer)
 if(CHIAKI_ENABLE_CLI)
 	add_definitions(-DCHIAKI_ENABLE_CLI)
 	target_link_libraries(chiaki chiaki-cli-lib)
@@ -211,5 +225,6 @@ if(CHIAKI_ENABLE_TESTS)
         PRIVATE
         Qt::Core
         chiaki-lib
+        gamehub-log-sanitizer
     )
 endif()

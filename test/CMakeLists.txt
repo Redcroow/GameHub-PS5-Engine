@@ -40,3 +40,16 @@ target_link_libraries(chiaki-unit chiaki-lib munit)
 if(CHIAKI_ENABLE_FFMPEG_DECODER)
 	target_link_libraries(chiaki-unit FFMPEG::avcodec FFMPEG::avutil)
 endif()
+
+
+# GameHub native binary log security tests.
+add_executable(gamehub-hexdump-test
+    gamehub_hexdump_test.c
+)
+
+target_link_libraries(gamehub-hexdump-test
+    PRIVATE chiaki-lib
+)
+
+add_test(NAME gamehub-hexdump
+         COMMAND gamehub-hexdump-test)

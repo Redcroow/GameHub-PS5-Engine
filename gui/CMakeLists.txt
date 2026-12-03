@@ -103,6 +103,21 @@ target_link_libraries(gamehub-log-sanitizer
     PRIVATE chiaki-lib
 )
 
+# GameHub FFmpeg logging adapter.
+add_library(gamehub-ffmpeg-logs STATIC
+    include/ffmpeglogadapter.h
+    src/ffmpeglogadapter.cpp
+)
+
+target_include_directories(gamehub-ffmpeg-logs
+    PUBLIC include
+)
+
+target_link_libraries(gamehub-ffmpeg-logs
+    PUBLIC chiaki-lib
+    PRIVATE FFMPEG::avutil
+)
+
 add_executable(chiaki WIN32
 		${RESOURCE_FILES}
 		${SOURCE_FILES}
@@ -113,7 +128,11 @@ add_library(placebo-libav-impl src/libav_impl.c)
 target_link_libraries(placebo-libav-impl PkgConfig::LIBPLACEBO FFMPEG::avcodec FFMPEG::avutil FFMPEG::avformat)
 target_link_libraries(chiaki PkgConfig::LIBPLACEBO placebo-libav-impl)
 
-target_link_libraries(chiaki chiaki-lib gamehub-log-sanitizer)
+target_link_libraries(chiaki
+    chiaki-lib
+    gamehub-log-sanitizer
+    gamehub-ffmpeg-logs
+)
 if(CHIAKI_ENABLE_CLI)
 	add_definitions(-DCHIAKI_ENABLE_CLI)
 	target_link_libraries(chiaki chiaki-cli-lib)
@@ -243,6 +262,22 @@ if(CHIAKI_ENABLE_TESTS)
         Qt::Core
         chiaki-lib
         gamehub-log-sanitizer
+        Threads::Threads
+    )
+endif()
+
+# GameHub FFmpeg log protection tests.
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-ffmpeg-log-test
+        tests/ffmpeg_log_test.cpp
+    )
+
+    target_link_libraries(gamehub-ffmpeg-log-test
+        PRIVATE
+        Qt::Core
+        gamehub-log-sanitizer
+        gamehub-ffmpeg-logs
+        FFMPEG::avutil
         Threads::Threads
     )
 endif()

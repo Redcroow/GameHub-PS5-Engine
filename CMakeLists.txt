@@ -285,6 +285,18 @@ if(CHIAKI_ENABLE_TESTS)
                  COMMAND gamehub-psn-error-test)
     endif()
 
+    if(TARGET gamehub-ffmpeg-log-test)
+        add_test(NAME gamehub-ffmpeg-logs
+                 COMMAND gamehub-ffmpeg-log-test)
+
+        set_tests_properties(gamehub-ffmpeg-logs
+            PROPERTIES
+            TIMEOUT 60
+            FAIL_REGULAR_EXPRESSION
+            "FAKE_FFMPEG_;192[.]0[.]2[.]123"
+        )
+    endif()
+
     if(TARGET gamehub-native-log-integration-test)
         add_test(NAME gamehub-native-log-integration
                  COMMAND gamehub-native-log-integration-test)

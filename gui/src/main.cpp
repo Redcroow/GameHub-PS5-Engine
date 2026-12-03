@@ -16,6 +16,7 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <QDir>
 #include <QSettings>
 #include <logsanitizer.h>
+#include <ffmpeglogadapter.h>
 #include <streamsession.h>
 #include <settings.h>
 #include <host.h>
@@ -78,6 +79,8 @@ int real_main(int argc, char *argv[])
 
         return 1;
     }
+
+    GameHub::InstallFfmpegLogAdapter();
 
 	qRegisterMetaType<DiscoveryHost>();
 	qRegisterMetaType<RegisteredHost>();

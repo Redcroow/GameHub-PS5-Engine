@@ -284,6 +284,18 @@ if(CHIAKI_ENABLE_TESTS)
         add_test(NAME gamehub-psn-errors
                  COMMAND gamehub-psn-error-test)
     endif()
+
+    if(TARGET gamehub-native-log-integration-test)
+        add_test(NAME gamehub-native-log-integration
+                 COMMAND gamehub-native-log-integration-test)
+
+        set_tests_properties(gamehub-native-log-integration
+            PROPERTIES
+            TIMEOUT 60
+            FAIL_REGULAR_EXPRESSION
+            "FAKE_BRIDGE_;87654321;192[.]0[.]2[.]123;2001:db8:0:0:0:0:0:42"
+        )
+    endif()
     if(TARGET gamehub-session-log-test)
         add_test(NAME gamehub-session-logs
                  COMMAND gamehub-session-log-test)

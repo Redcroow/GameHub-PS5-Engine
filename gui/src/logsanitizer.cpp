@@ -2,6 +2,12 @@
 
 #include <logsanitizer.h>
 #include <QRegularExpression>
+#include <QByteArray>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QScopedValueRollback>
+
+#include <chiaki/log.h>
 
 namespace GameHub
 {
@@ -76,6 +82,18 @@ static const QRegularExpression &sanitize_credentials_re()
 
 QString SanitizeLogMessage(const QString &msg)
 {
+    // Prevent recursive sanitization on the same thread.
+    static thread_local bool sanitizing = false;
+
+    if(sanitizing)
+        return QStringLiteral("[Log message suppressed]");
+
+    QScopedValueRollback<bool> guard(sanitizing, true);
+
+    // Keep the mutex alive during process shutdown.
+    static auto *mutex = new QMutex;
+    QMutexLocker lock(mutex);
+
 	QString sanitized = msg;
 
     // Redact credential fields before generic identifiers.
@@ -97,6 +115,75 @@ QString SanitizeLogMessage(const QString &msg)
 	sanitized.replace(sanitize_long_hex_re(), QStringLiteral("<redacted-hex>"));
 
 	return sanitized;
+}
+
+
+// Native C-to-C++ logging bridge.
+static void NativeLogFilter(
+    ChiakiLogLevel level,
+    const char *msg,
+    ChiakiLogCb destination,
+    void *user
+) noexcept
+{
+    if(!msg || !destination)
+        return;
+
+    try
+    {
+        const QByteArray sanitized =
+            SanitizeLogMessage(
+                QString::fromUtf8(msg)
+            ).toUtf8();
+
+        // Sanitization has completed and its lock
+        // has been released before forwarding.
+        destination(
+            level,
+            sanitized.constData(),
+            user
+        );
+    }
+    catch(...)
+    {
+        // Fail closed: never forward the original message.
+        // Do not log recursively from this error handler.
+    }
+}
+
+bool InstallNativeLogFilter() noexcept
+{
+    try
+    {
+        // Validate every existing sanitization rule before
+        // enabling native logging.
+        const QRegularExpression *rules[] = {
+            &sanitize_credentials_re(),
+            &sanitize_ipv4_re(),
+            &sanitize_ipv6_re(),
+            &sanitize_labeled_secret_re(),
+            &sanitize_account_id_re(),
+            &sanitize_duid_re(),
+            &sanitize_session_id_eq_re(),
+            &sanitize_session_id_token_re(),
+            &sanitize_uuid_re(),
+            &sanitize_long_hex_re()
+        };
+
+        for(const auto *rule : rules)
+        {
+            if(!rule->isValid())
+                return false;
+        }
+
+        return chiaki_log_install_filter(
+            NativeLogFilter
+        );
+    }
+    catch(...)
+    {
+        return false;
+    }
 }
 
 } // namespace GameHub

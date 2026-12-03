@@ -15,6 +15,7 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 
 #include <QDir>
 #include <QSettings>
+#include <logsanitizer.h>
 #include <streamsession.h>
 #include <settings.h>
 #include <host.h>
@@ -68,6 +69,16 @@ int RunMain(QGuiApplication &app, Settings *settings, bool exit_app_on_stream_ex
 
 int real_main(int argc, char *argv[])
 {
+    if(!GameHub::InstallNativeLogFilter())
+    {
+        fprintf(
+            stderr,
+            "Failed to initialize GameHub log protection.\n"
+        );
+
+        return 1;
+    }
+
 	qRegisterMetaType<DiscoveryHost>();
 	qRegisterMetaType<RegisteredHost>();
 	qRegisterMetaType<HostMAC>();

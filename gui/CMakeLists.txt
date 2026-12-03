@@ -100,6 +100,7 @@ target_include_directories(gamehub-log-sanitizer
 
 target_link_libraries(gamehub-log-sanitizer
     PUBLIC Qt::Core
+    PRIVATE chiaki-lib
 )
 
 add_executable(chiaki WIN32
@@ -226,5 +227,22 @@ if(CHIAKI_ENABLE_TESTS)
         Qt::Core
         chiaki-lib
         gamehub-log-sanitizer
+    )
+endif()
+
+# GameHub native logging integration tests.
+if(CHIAKI_ENABLE_TESTS)
+    find_package(Threads REQUIRED)
+
+    add_executable(gamehub-native-log-integration-test
+        tests/native_log_integration_test.cpp
+    )
+
+    target_link_libraries(gamehub-native-log-integration-test
+        PRIVATE
+        Qt::Core
+        chiaki-lib
+        gamehub-log-sanitizer
+        Threads::Threads
     )
 endif()

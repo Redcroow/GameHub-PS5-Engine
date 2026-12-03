@@ -9,6 +9,9 @@ namespace GameHub
 {
     // Redact sensitive information before logging.
     QString SanitizeLogMessage(const QString &msg);
+
+    // Install once, before starting native logging threads.
+    bool InstallNativeLogFilter() noexcept;
 }
 
 #endif // GAMEHUB_LOGSANITIZER_H

@@ -16,6 +16,7 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <QDir>
 #include <QSettings>
 #include <logsanitizer.h>
+#include <qtlogadapter.h>
 #include <ffmpeglogadapter.h>
 #include <sdllogadapter.h>
 #include <streamsession.h>
@@ -81,6 +82,7 @@ int real_main(int argc, char *argv[])
         return 1;
     }
 
+    GameHub::InstallQtLogAdapter();
     GameHub::InstallFfmpegLogAdapter();
     GameHub::InstallSdlLogAdapter();
 

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <logsanitizer.h>
+#include <qtlogadapter.h>
+#include <QtLogging>
+#include <mutex>
+#include <cstdio>
 #include <QRegularExpression>
 #include <QByteArray>
 #include <QMutex>
@@ -118,6 +122,9 @@ QString SanitizeLogMessage(const QString &msg)
 }
 
 
+// Prevent Qt logging from re-entering a native log destination.
+static thread_local bool native_log_forwarding = false;
+
 // Native C-to-C++ logging bridge.
 static void NativeLogFilter(
     ChiakiLogLevel level,
@@ -131,6 +138,9 @@ static void NativeLogFilter(
 
     try
     {
+        QScopedValueRollback<bool> forwarding_guard(
+            native_log_forwarding, true);
+
         const QByteArray sanitized =
             SanitizeLogMessage(
                 QString::fromUtf8(msg)
@@ -184,6 +194,103 @@ bool InstallNativeLogFilter() noexcept
     {
         return false;
     }
+}
+
+
+struct QtLogRoute
+{
+    QMutex mutex;
+    ChiakiLog *destination = nullptr;
+};
+
+static QtLogRoute &GetQtLogRoute()
+{
+    // Keep the routing state alive until process termination.
+    static auto *route = new QtLogRoute;
+    return *route;
+}
+
+static void QtLogHandler(
+    QtMsgType type,
+    const QMessageLogContext &context,
+    const QString &msg
+) noexcept
+{
+    (void)context;
+
+    static thread_local bool handling = false;
+
+    if(handling || native_log_forwarding)
+    {
+        if(type == QtFatalMsg)
+            std::fputs("Fatal Qt error.\n", stderr);
+        return;
+    }
+
+    QScopedValueRollback<bool> guard(handling, true);
+
+    try
+    {
+        ChiakiLogLevel level;
+
+        switch(type)
+        {
+        case QtDebugMsg:
+            level = CHIAKI_LOG_DEBUG;
+            break;
+        case QtInfoMsg:
+            level = CHIAKI_LOG_INFO;
+            break;
+        case QtWarningMsg:
+            level = CHIAKI_LOG_WARNING;
+            break;
+        case QtCriticalMsg:
+        case QtFatalMsg:
+            level = CHIAKI_LOG_ERROR;
+            break;
+        default:
+            return;
+        }
+
+        const QByteArray utf8 = msg.toUtf8();
+
+        auto &route = GetQtLogRoute();
+
+        // Avoid blocking on another logging thread.
+        std::unique_lock<QMutex> lock(
+            route.mutex, std::try_to_lock);
+
+        ChiakiLog *destination =
+            lock.owns_lock() && type != QtFatalMsg
+                ? route.destination
+                : nullptr;
+
+        // Both destinations pass through the native filter.
+        chiaki_log(
+            destination, level, "[Qt] %s", utf8.constData());
+
+        if(type == QtFatalMsg)
+            std::fflush(stdout);
+    }
+    catch(...)
+    {
+        // Never forward the original message on failure.
+        if(type == QtFatalMsg)
+            std::fputs("Fatal Qt error.\n", stderr);
+    }
+}
+
+void InstallQtLogAdapter()
+{
+    GetQtLogRoute();
+    qInstallMessageHandler(QtLogHandler);
+}
+
+void SetQtLogDestination(ChiakiLog *destination)
+{
+    auto &route = GetQtLogRoute();
+    QMutexLocker lock(&route.mutex);
+    route.destination = destination;
 }
 
 } // namespace GameHub

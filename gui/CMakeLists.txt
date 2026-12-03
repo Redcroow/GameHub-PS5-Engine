@@ -269,6 +269,16 @@ endif()
 if(CHIAKI_ENABLE_TESTS)
     find_package(Threads REQUIRED)
 
+    add_executable(gamehub-qt-log-test
+        tests/qt_log_test.cpp
+    )
+    target_link_libraries(gamehub-qt-log-test PRIVATE
+        Qt::Core
+        chiaki-lib
+        gamehub-log-sanitizer
+        Threads::Threads
+    )
+
     add_executable(gamehub-native-log-integration-test
         tests/native_log_integration_test.cpp
     )

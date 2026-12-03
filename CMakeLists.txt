@@ -309,6 +309,17 @@ if(CHIAKI_ENABLE_TESTS)
         )
     endif()
 
+    if(TARGET gamehub-qt-log-test)
+        add_test(NAME gamehub-qt-logs
+                 COMMAND gamehub-qt-log-test)
+
+        set_tests_properties(gamehub-qt-logs
+            PROPERTIES
+                TIMEOUT 60
+                FAIL_REGULAR_EXPRESSION "FAKE_QT_;192[.]0[.]2[.]123"
+        )
+    endif()
+
     if(TARGET gamehub-native-log-integration-test)
         add_test(NAME gamehub-native-log-integration
                  COMMAND gamehub-native-log-integration-test)

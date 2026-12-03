@@ -338,7 +338,7 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
                 }
                 i++;
             }
-            qCWarning(chiakiGui) << "Couldn't find PSN host with the requested nickname: " << auto_connect_nickname;
+            qCWarning(chiakiGui) << "Couldn't find PSN host with the requested nickname.";
         });
         psn_auto_connect_timer->start(PSN_INTERNET_WAIT_SECONDS * 1000);
     }
@@ -631,7 +631,7 @@ void QmlBackend::profileChanged()
                 }
                 i++;
             }
-            qCWarning(chiakiGui) << "Couldn't find PSN host with the requested nickname: " << auto_connect_nickname;
+            qCWarning(chiakiGui) << "Couldn't find PSN host with the requested nickname.";
         });
         psn_auto_connect_timer->start(PSN_INTERNET_WAIT_SECONDS * 1000);
     }

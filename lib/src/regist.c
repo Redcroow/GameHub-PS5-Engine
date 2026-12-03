@@ -919,7 +919,7 @@ static ChiakiErrorCode regist_parse_response_payload(ChiakiRegist *regist, Chiak
 		}
 		else
 		{
-			CHIAKI_LOGI(regist->log, "Regist received unknown key %s in response payload", header->key);
+			CHIAKI_LOGI(regist->log, "Regist received unknown key in response payload");
 		}
 	}
 

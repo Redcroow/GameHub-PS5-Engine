@@ -379,16 +379,19 @@ static bool aia_fetch_curl(const char *url, uint8_t **der_out, size_t *der_len_o
 		return false;
 
 	AiaDownload dl = { NULL, 0, false };
-	curl_easy_setopt(curl, CURLOPT_URL, url);
-	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, aia_download_write);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dl);
-	if(!chiaki_aia_configure_transfer(curl, control)) {
-		curl_easy_cleanup(curl);
-		return false;
+	if(curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, aia_download_write) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &dl) != CURLE_OK ||
+	    !chiaki_aia_configure_transfer(curl, control) ||
+	    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK)
+	{
+	    curl_easy_cleanup(curl);
+	    return false;
 	}
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
-	curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
 
 	CURLcode res = curl_easy_perform(curl);
 	curl_easy_cleanup(curl);

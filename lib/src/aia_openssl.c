@@ -323,16 +323,17 @@ bool chiaki_aia_peek_leaf(const char *host, uint8_t **der_out, size_t *der_len_o
 	if(!curl)
 		return false;
 
-	curl_easy_setopt(curl, CURLOPT_URL, url);
-	curl_easy_setopt(curl, CURLOPT_CERTINFO, 1L);
-	curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
-	if(!chiaki_aia_configure_transfer(curl, control)) {
-		curl_easy_cleanup(curl);
-		return false;
+	if(curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_CERTINFO, 1L) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L) != CURLE_OK ||
+	    !chiaki_aia_configure_transfer(curl, control) ||
+	    curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L) != CURLE_OK ||
+	    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L) != CURLE_OK)
+	{
+	    curl_easy_cleanup(curl);
+	    return false;
 	}
-	curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L);
-	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 
 	CURLcode res = curl_easy_perform(curl);
 	struct curl_certinfo *ci = NULL;

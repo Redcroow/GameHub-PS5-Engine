@@ -2187,23 +2187,35 @@ static void* websocket_thread_func(void *user) {
 
     CURLcode res = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     if(res != CURLE_OK)
-        CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_HTTPHEADER failed with CURL error %s", curl_easy_strerror(res));
+    {
+        CHIAKI_LOGE(session->log, "websocket_thread_func: CURL setopt CURLOPT_HTTPHEADER failed with CURL error %s", curl_easy_strerror(res));
+        goto ws_after_recovery;
+    }
     res = curl_easy_setopt(curl, CURLOPT_SHARE, session->curl_share);
     if(res != CURLE_OK)
         CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_SHAREfailed with CURL error %s", curl_easy_strerror(res));
     res = curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
     if(res != CURLE_OK)
-        CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_FAILONERROR failed with CURL error %s", curl_easy_strerror(res));
+    {
+        CHIAKI_LOGE(session->log, "websocket_thread_func: CURL setopt CURLOPT_FAILONERROR failed with CURL error %s", curl_easy_strerror(res));
+        goto ws_after_recovery;
+    }
     res = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 0L);
     if(res != CURLE_OK)
         CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_TIMEOUT failed with CURL error %s", curl_easy_strerror(res));
     res = curl_easy_setopt(curl, CURLOPT_URL, ws_url);
     if(res != CURLE_OK)
-        CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_URL failed with CURL error %s", curl_easy_strerror(res));
+    {
+        CHIAKI_LOGE(session->log, "websocket_thread_func: CURL setopt CURLOPT_URL failed with CURL error %s", curl_easy_strerror(res));
+        goto ws_after_recovery;
+    }
     curl_easy_setopt(curl, CURLOPT_CERTINFO, 1L);
     res = curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 2L);
     if(res != CURLE_OK)
-        CHIAKI_LOGW(session->log, "websocket_thread_func: CURL setopt CURLOPT_CONNECT_ONLY failed with CURL error %s", curl_easy_strerror(res));
+    {
+        CHIAKI_LOGE(session->log, "websocket_thread_func: CURL setopt CURLOPT_CONNECT_ONLY failed with CURL error %s", curl_easy_strerror(res));
+        goto ws_after_recovery;
+    }
     bool aia_attempted = false;
     bool aia_blob_supported =
         curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, NULL) == CURLE_OK;
@@ -2274,13 +2286,21 @@ ws_connect_attempt:
             {
                 CHIAKI_LOGE(session->log, "websocket_thread_func: could not apply the repaired chain: %s",
                     curl_easy_strerror(blob_res));
-                aia_blob_supported = false;
+                free(aia_blob);
+                res = blob_res;
+                goto ws_after_recovery;
             }
             free(aia_blob);
         }
     }
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    res = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    if(res == CURLE_OK)
+        res = curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    if(res != CURLE_OK)
+    {
+        CHIAKI_LOGE(session->log, "websocket_thread_func: Mandatory TLS configuration failed: %s", curl_easy_strerror(res));
+        goto ws_after_recovery;
+    }
     CHIAKI_LOGI(session->log, "websocket_thread_func: connecting to server with peer verification ENABLED (aia blob %zu bytes, gen %u)", chiaki_aia_blob_len(), chiaki_aia_blob_generation());
 
     res = curl_easy_perform(curl);
@@ -2545,8 +2565,7 @@ ws_after_recovery:
                 if(deleted_id && session->session_id[0]
                     && strcmp(deleted_id, session->session_id) != 0)
                 {
-                    CHIAKI_LOGI(session->log, "websocket_thread_func: ignoring deletion of unrelated session %s (ours is %s)",
-                        deleted_id, session->session_id);
+                    CHIAKI_LOGI(session->log, "websocket_thread_func: ignoring deletion of unrelated session");
                 }
                 else
                     session_deleted = true;

@@ -13,6 +13,8 @@
 int real_main(int argc, char *argv[]);
 int main(int argc, char *argv[]) { return real_main(argc, argv); }
 
+#include <QDir>
+#include <QSettings>
 #include <streamsession.h>
 #include <settings.h>
 #include <host.h>
@@ -73,8 +75,53 @@ int real_main(int argc, char *argv[])
 	qRegisterMetaType<ChiakiRegistEventType>();
 	qRegisterMetaType<ChiakiLogLevel>();
 
-	QGuiApplication::setOrganizationName("Chiaki");
-	QGuiApplication::setApplicationName("Chiaki");
+	const QString engine_data_dir =
+		qEnvironmentVariable("GAMEHUB_ENGINE_DATA_DIR");
+
+	if(engine_data_dir.isEmpty() ||
+	   !QDir::isAbsolutePath(engine_data_dir))
+	{
+		fprintf(stderr,
+			"GAMEHUB_ENGINE_DATA_DIR must be an absolute path.\n");
+		return 1;
+	}
+
+	const QString config_dir =
+		QDir(engine_data_dir).filePath("config");
+
+	const QString system_config_dir =
+		QDir(config_dir).filePath("system");
+
+	const QString cache_dir =
+		QDir(engine_data_dir).filePath("cache");
+
+	const QString logs_dir =
+		QDir(engine_data_dir).filePath("logs");
+
+	if(!QDir().mkpath(config_dir) ||
+	   !QDir().mkpath(system_config_dir) ||
+	   !QDir().mkpath(cache_dir) ||
+	   !QDir().mkpath(logs_dir))
+	{
+		fprintf(stderr,
+			"Failed to create GameHub engine data directories.\n");
+		return 1;
+	}
+
+	QSettings::setDefaultFormat(QSettings::IniFormat);
+
+	QSettings::setPath(
+		QSettings::IniFormat,
+		QSettings::UserScope,
+		config_dir);
+
+	QSettings::setPath(
+		QSettings::IniFormat,
+		QSettings::SystemScope,
+		system_config_dir);
+
+	QGuiApplication::setOrganizationName("GameHub");
+	QGuiApplication::setApplicationName("PS5Engine");
 	QGuiApplication::setApplicationVersion(CHIAKI_VERSION);
 	QGuiApplication::setApplicationDisplayName("chiaki-ng");
 #if defined(Q_OS_MACOS)

@@ -3,7 +3,6 @@
 #include <sessionlog.h>
 #include <chiaki/log.h>
 
-#include <QStandardPaths>
 #include <QDir>
 #include <QRegularExpression>
 #include <QDateTime>
@@ -190,17 +189,18 @@ static QString SanitizeLogMessage(const QString &msg)
 
 QString GetLogBaseDir()
 {
-	auto base_dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-	if(base_dir.isEmpty())
+	const QString base_dir =
+		qEnvironmentVariable("GAMEHUB_ENGINE_DATA_DIR");
+
+	if(base_dir.isEmpty() || !QDir::isAbsolutePath(base_dir))
 		return QString();
 
-	QDir dir(base_dir);
-	if(!dir.mkpath("log"))
-		return QString();
-	if(!dir.cd("log"))
+	const QString logs_dir = QDir(base_dir).filePath("logs");
+
+	if(!QDir().mkpath(logs_dir))
 		return QString();
 
-	return dir.absolutePath();
+	return QDir(logs_dir).absolutePath();
 }
 
 QString CreateLogFilename()

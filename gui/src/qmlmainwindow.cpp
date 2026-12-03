@@ -1,3 +1,4 @@
+#include <QDir>
 #include "qmlmainwindow.h"
 #include "qmlbackend.h"
 #include "qmlsvgprovider.h"
@@ -27,7 +28,6 @@ extern "C" {
 #include <QElapsedTimer>
 #include <QThread>
 #include <QShortcut>
-#include <QStandardPaths>
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QFile>
@@ -2411,15 +2411,20 @@ static AVFrame *make_startup_warmup_frame(unsigned width, unsigned height, bool 
 
 static QString shader_cache_path()
 {
-    static QString path = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/pl_shader.cache";
+    static const QString path =
+        QDir(qEnvironmentVariable("GAMEHUB_ENGINE_DATA_DIR"))
+            .filePath("cache/pl_shader.cache");
     return path;
 }
 
 
 static const char *render_params_path()
 {
-    static QString path = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation) + "/Chiaki/pl_render_params.conf";
-    return qPrintable(path);
+    static const QByteArray path =
+        QDir(qEnvironmentVariable("GAMEHUB_ENGINE_DATA_DIR"))
+            .filePath("config/pl_render_params.conf")
+            .toLocal8Bit();
+    return path.constData();
 }
 
 static const struct pl_hook *load_mpv_hook(pl_gpu gpu, const QString &path)

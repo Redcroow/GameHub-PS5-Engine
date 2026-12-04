@@ -234,6 +234,14 @@ install(FILES io.github.streetpea.Chiaki4deck.appdata.xml DESTINATION share/meta
 if(CHIAKI_ENABLE_TESTS)
     find_package(Qt6 REQUIRED COMPONENTS Network)
 
+    add_executable(gamehub-dpapi-isolation-test
+        tests/dpapi_isolation_test.cpp
+    )
+
+    target_link_libraries(gamehub-dpapi-isolation-test
+        PRIVATE gamehub-secure-storage
+    )
+
     add_executable(gamehub-secure-storage-test
         tests/securestorage_test.cpp
     )

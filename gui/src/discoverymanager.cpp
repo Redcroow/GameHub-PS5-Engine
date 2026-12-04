@@ -21,7 +21,7 @@
 
 #define PING_MS		500
 #define HOSTS_MAX	16
-#define DROP_PINGS	3
+#define DROP_PINGS	10
 
 HostMAC DiscoveryHost::GetHostMAC() const
 {

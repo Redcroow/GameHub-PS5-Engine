@@ -6,6 +6,8 @@
 #include <QTemporaryDir>
 #include <QDirIterator>
 #include <QSettings>
+#include <QFile>
+#include <QDir>
 #include <QDateTime>
 
 #include <cstdio>
@@ -43,58 +45,57 @@ static bool CheckStoredHosts(
     int expected_count,
     const RegisteredHost &removed)
 {
-    QDirIterator files(
+    QDirIterator ini_files(
         directory,
-        QStringList{QStringLiteral("*.ini")},
+        QStringList{"*.ini"},
         QDir::Files,
         QDirIterator::Subdirectories);
 
-    bool found = false;
-    bool ok = true;
-
-    while(files.hasNext())
+    while(ini_files.hasNext())
     {
-        QSettings disk(files.next(), QSettings::IniFormat);
+        QSettings disk(ini_files.next(), QSettings::IniFormat);
+
         disk.setFallbacksEnabled(false);
+        disk.sync();
 
-        if(!disk.contains("registered_hosts/size"))
-            continue;
+        if(disk.status() != QSettings::NoError)
+            return false;
 
-        found = true;
-
-        ok &= disk.value("registered_hosts/size").toInt()
-            == expected_count;
-
-        for(const QString &key : disk.allKeys())
+        for(const auto &key : disk.allKeys())
         {
-            if(!key.startsWith("registered_hosts/") ||
-               key == "registered_hosts/size")
-                continue;
-
-            const QStringList parts = key.split('/');
-
-            bool valid_index = false;
-            const int index = parts.value(1).toInt(&valid_index);
-
-            ok &= valid_index &&
-                  index > 0 &&
-                  index <= expected_count;
-
-            if(key.endsWith("/rp_regist_key"))
-                ok &= disk.value(key).toByteArray()
-                    != removed.GetRPRegistKey();
-
-            if(key.endsWith("/rp_key"))
-                ok &= disk.value(key).toByteArray()
-                    != removed.GetRPKey();
-
-            if(key.endsWith("/server_nickname"))
-                ok &= disk.value(key).toString()
-                    != removed.GetServerNickname();
+            if(key.startsWith("registered_hosts/"))
+                return false;
         }
     }
 
-    return found && ok;
+    QDirIterator secret_files(
+        directory,
+        QStringList{"secret-hosts-v1-*.bin"},
+        QDir::Files,
+        QDirIterator::Subdirectories);
+
+    int files = 0;
+
+    while(secret_files.hasNext())
+    {
+        QFile file(secret_files.next());
+
+        if(!file.open(QIODevice::ReadOnly))
+            return false;
+
+        const QByteArray encrypted = file.readAll();
+
+        if(encrypted.isEmpty() ||
+           encrypted.contains(removed.GetRPRegistKey()) ||
+           encrypted.contains(removed.GetRPKey()) ||
+           encrypted.contains(
+               removed.GetServerNickname().toUtf8()))
+            return false;
+
+        ++files;
+    }
+
+    return files == (expected_count > 0 ? 1 : 0);
 }
 
 int main(int argc, char **argv)
@@ -136,8 +137,24 @@ int main(int argc, char **argv)
     {
         Settings settings(QString{});
 
-        settings.AddRegisteredHost(keep);
-        settings.AddRegisteredHost(remove);
+#ifndef Q_OS_WIN
+        return Check(
+            !settings.AddRegisteredHost(keep),
+            "Unsupported platform refuses console storage")
+                ? 0 : 1;
+#endif
+
+        ok &= Check(
+            settings.AddRegisteredHost(keep),
+            "First console encrypted and stored");
+
+        ok &= Check(
+            settings.AddRegisteredHost(remove),
+            "Second console encrypted and stored");
+
+        ok &= Check(
+            CheckStoredHosts(directory.path(), 2, remove),
+            "Console credentials absent from plaintext storage");
 
 #ifdef Q_OS_WIN
         ok &= Check(
@@ -209,7 +226,7 @@ int main(int argc, char **argv)
 
         ok &= Check(
             CheckStoredHosts(directory.path(), 1, remove),
-            "No stale registered host entries on disk");
+            "Encrypted association list updated without plaintext entries");
     }
 
     {
@@ -247,11 +264,90 @@ int main(int argc, char **argv)
 
         ok &= Check(
             CheckStoredHosts(directory.path(), 0, keep),
-            "No residual entries after removing last console");
+            "Encrypted association file removed after last console");
 
         ok &= Check(
             settings.RemoveRegisteredHost(keep_mac),
             "Repeated dissociation is safe");
+    }
+
+    {
+        Settings primary(QString{});
+        Settings secondary("profile-b");
+
+        ok &= Check(
+            primary.AddRegisteredHost(keep) &&
+            secondary.AddRegisteredHost(remove),
+            "Two profiles store encrypted associations");
+
+        ok &= Check(
+            primary.GetRegisteredHostRegistered(keep_mac) &&
+            !primary.GetRegisteredHostRegistered(remove_mac) &&
+            secondary.GetRegisteredHostRegistered(remove_mac) &&
+            !secondary.GetRegisteredHostRegistered(keep_mac),
+            "Console associations isolated by profile");
+    }
+
+    {
+        Settings primary(QString{});
+
+        primary.DeleteProfile("profile-b");
+
+        Settings secondary("profile-b");
+
+        ok &= Check(
+            secondary.GetRegisteredHosts().isEmpty() &&
+            primary.GetRegisteredHostRegistered(keep_mac),
+            "Profile deletion preserves other console associations");
+
+        ok &= Check(
+            primary.GetRegisteredHost(keep_mac).GetRPRegistKey()
+                == keep.GetRPRegistKey() &&
+            primary.GetRegisteredHost(keep_mac).GetRPKey()
+                == keep.GetRPKey() &&
+            primary.GetRegisteredHost(keep_mac).GetConsolePin()
+                == keep.GetConsolePin(),
+            "Keys and console PIN restored correctly");
+    }
+
+    {
+        QDirIterator files(
+            directory.path(),
+            QStringList{"secret-hosts-v1-*.bin"},
+            QDir::Files,
+            QDirIterator::Subdirectories);
+
+        const QString path =
+            files.hasNext() ? files.next() : QString();
+
+        QFile file(path);
+
+        bool corrupted = !path.isEmpty() &&
+            file.open(QIODevice::WriteOnly | QIODevice::Truncate);
+
+        if(corrupted)
+        {
+            corrupted = file.write("invalid", 7) == 7;
+            file.close();
+        }
+
+        ok &= Check(
+            corrupted,
+            "Corrupt encrypted association prepared");
+
+        Settings broken(QString{});
+
+        ok &= Check(
+            broken.GetRegisteredHosts().isEmpty(),
+            "Corrupt association record rejected");
+
+        ok &= Check(
+            !broken.AddRegisteredHost(remove),
+            "Invalid storage cannot be silently overwritten");
+
+        ok &= Check(
+            !broken.RemoveRegisteredHost(keep_mac),
+            "Unavailable storage cannot report successful dissociation");
     }
 
     return ok ? 0 : 1;

@@ -3,6 +3,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QDateTime>
 #include <QDebug>
@@ -71,38 +72,10 @@ static const QString frame_mixer_key = QStringLiteral("settings/placebo_frame_mi
 
 static void MigrateSettingsTo2(QSettings *settings)
 {
-	QList<QMap<QString, QVariant>> hosts;
-	int count = settings->beginReadArray("registered_hosts");
-	for(int i=0; i<count; i++)
-	{
-		settings->setArrayIndex(i);
-		QMap<QString, QVariant> host;
-		for(QString k : settings->allKeys())
-			host[k] = settings->value(k);
-		hosts.append(host);
-	}
-	settings->endArray();
-	settings->remove("registered_hosts");
-	settings->beginWriteArray("registered_hosts");
-	int i=0;
-	for(const auto &host : hosts)
-	{
-		settings->setArrayIndex(i);
-		settings->setValue("target", (int)CHIAKI_TARGET_PS4_10);
-		for(auto it = host.constBegin(); it != host.constEnd(); it++)
-		{
-			QString k = it.key();
-			if(k == "ps4_nickname")
-				k = "server_nickname";
-			else if(k == "ps4_mac")
-				k = "server_mac";
-			settings->setValue(k, it.value());
-		}
-		i++;
-	}
-	settings->endArray();
+        // Legacy plaintext associations are no longer supported.
+        settings->remove("registered_hosts");
 
-	QString hw_decoder = settings->value("settings/hw_decode_engine").toString();
+        QString hw_decoder = settings->value("settings/hw_decode_engine").toString();
 	settings->remove("settings/hw_decode_engine");
 	if(hw_decoder != "none")
 		settings->setValue("settings/hw_decoder", hw_decoder);
@@ -296,6 +269,21 @@ QString PsnStorageKey(const QSettings &settings)
                 QCryptographicHash::Sha256).toHex());
 }
 
+QString RegisteredHostsStorageKey(const QSettings &settings)
+{
+    return QStringLiteral("hosts-v1-") +
+        PsnStorageKey(settings).mid(
+            QStringLiteral("psn-v1-").size());
+}
+
+bool PurgeLegacyRegisteredHosts(QSettings &settings)
+{
+    settings.remove("registered_hosts");
+    settings.sync();
+
+    return settings.status() == QSettings::NoError;
+}
+
 bool PurgeLegacyPsnCredentials(QSettings &settings)
 {
     settings.remove("settings/psn_auth_token");
@@ -344,6 +332,9 @@ Settings::Settings(const QString &conf, QObject *parent) : QObject(parent),
 	default_settings.setFallbacksEnabled(false);
 	MigrateSettings(&default_settings);
 	MigrateVideoProfile(&default_settings);
+
+        if(!PurgeLegacyRegisteredHosts(default_settings))
+                qWarning("Failed to remove legacy console associations.");
 	default_settings.setValue("version", SETTINGS_VERSION);
 	LoadProfiles();
 	InitializePlaceboSettings(&placebo_settings);
@@ -2197,10 +2188,19 @@ void Settings::DeleteProfile(QString profile)
 	if(PsnStorageKey(delete_profile) == PsnStorageKey(settings))
 	    ++psn_credentials_revision;
 
+	if(!PurgeLegacyRegisteredHosts(delete_profile) ||
+	   PsnStorage(delete_profile).Remove(
+	       RegisteredHostsStorageKey(delete_profile))
+	           != GameHub::SecureStorageStatus::Ok)
+	{
+	    qWarning("Failed to remove profile console associations.");
+	    return;
+	}
+
 	registered_hosts.clear();
 	manual_hosts.clear();
 	controller_mappings.clear();
-	SaveRegisteredHosts(&delete_profile);
+
 	SaveHiddenHosts(&delete_profile);
 	SaveManualHosts(&delete_profile);
 	SaveControllerMappings(&delete_profile);
@@ -2214,24 +2214,74 @@ void Settings::DeleteProfile(QString profile)
 	LoadControllerMappings();
 }
 
-void Settings::LoadRegisteredHosts(QSettings *qsettings)
+void Settings::LoadRegisteredHosts()
 {
-        if(!qsettings)
-                qsettings = &settings;
+    registered_hosts.clear();
+    registered_hosts_storage_ready = false;
 
-        registered_hosts.clear();
+    if(!PurgeLegacyRegisteredHosts(settings))
+    {
+        qWarning("Failed to remove legacy console associations.");
+    }
+    else
+    {
+        const auto result =
+            PsnStorage(settings).Read(
+                RegisteredHostsStorageKey(settings));
 
-        int count = qsettings->beginReadArray("registered_hosts");
-        for(int i = 0; i < count; i++)
+        if(result.status == GameHub::SecureStorageStatus::NotFound)
         {
-                qsettings->setArrayIndex(i);
-                RegisteredHost host = RegisteredHost::LoadFromSettings(qsettings);
-                registered_hosts[host.GetServerMAC()] = host;
+            registered_hosts_storage_ready = true;
         }
-        qsettings->endArray();
+        else if(result.status == GameHub::SecureStorageStatus::Ok)
+        {
+            QJsonParseError error{};
 
-        RebuildRegisteredHostIndexes();
-        emit RegisteredHostsUpdated();
+            const auto document =
+                QJsonDocument::fromJson(result.data, &error);
+
+            const auto object = document.object();
+
+            if(error.error == QJsonParseError::NoError &&
+               document.isObject() &&
+               object.value("version").toInt() == 1 &&
+               object.value("hosts").isArray())
+            {
+                QMap<HostMAC, RegisteredHost> loaded;
+                bool valid = true;
+
+                for(const auto &value :
+                    object.value("hosts").toArray())
+                {
+                    RegisteredHost host;
+
+                    if(!value.isObject() ||
+                       !RegisteredHost::FromJson(
+                           value.toObject(), host) ||
+                       loaded.contains(host.GetServerMAC()))
+                    {
+                        valid = false;
+                        break;
+                    }
+
+                    loaded.insert(host.GetServerMAC(), host);
+                }
+
+                if(valid)
+                {
+                    registered_hosts = loaded;
+                    registered_hosts_storage_ready = true;
+                }
+            }
+        }
+    }
+
+    if(!registered_hosts_storage_ready)
+        qWarning("Secure console storage is unavailable or invalid.");
+
+    RebuildRegisteredHostIndexes();
+
+    emit RegisteredHostsUpdated();
 }
 
 void Settings::RebuildRegisteredHostIndexes()
@@ -2248,50 +2298,85 @@ void Settings::RebuildRegisteredHostIndexes()
         }
 }
 
-void Settings::SaveRegisteredHosts(QSettings *qsettings)
+bool Settings::SaveRegisteredHosts(
+    const QMap<HostMAC, RegisteredHost> &hosts)
 {
-        if(!qsettings)
-                qsettings = &settings;
+    if(!registered_hosts_storage_ready ||
+       !PurgeLegacyRegisteredHosts(settings))
+        return false;
 
-        // Remove stale entries before rewriting the array.
-        qsettings->remove("registered_hosts");
+    const auto storage = PsnStorage(settings);
+    const QString key = RegisteredHostsStorageKey(settings);
 
-        qsettings->beginWriteArray(
-                "registered_hosts", registered_hosts.size());
+    if(hosts.isEmpty())
+        return storage.Remove(key) ==
+            GameHub::SecureStorageStatus::Ok;
 
-        int i = 0;
+    QJsonArray records;
 
-        for(const auto &host : registered_hosts)
-        {
-                qsettings->setArrayIndex(i++);
-                host.SaveToSettings(qsettings);
-        }
+    for(const auto &host : hosts)
+    {
+        const auto object = host.ToJson();
 
-        qsettings->endArray();
+        RegisteredHost validated;
+
+        if(!RegisteredHost::FromJson(object, validated))
+            return false;
+
+        records.append(object);
+    }
+
+    const QJsonObject object{
+        {"version", 1},
+        {"hosts", records}
+    };
+
+    return storage.Store(
+        key,
+        QJsonDocument(object).toJson(QJsonDocument::Compact))
+            == GameHub::SecureStorageStatus::Ok;
 }
 
-void Settings::AddRegisteredHost(const RegisteredHost &host)
+bool Settings::AddRegisteredHost(const RegisteredHost &host)
 {
-        registered_hosts[host.GetServerMAC()] = host;
+    auto updated = registered_hosts;
 
-        RebuildRegisteredHostIndexes();
-        SaveRegisteredHosts();
+    updated[host.GetServerMAC()] = host;
 
-        emit RegisteredHostsUpdated();
+    if(!SaveRegisteredHosts(updated))
+        return false;
+
+    registered_hosts = updated;
+
+    RebuildRegisteredHostIndexes();
+
+    emit RegisteredHostsUpdated();
+
+    return true;
 }
 
 bool Settings::RemoveRegisteredHost(const HostMAC &mac)
 {
-        if(!registered_hosts.contains(mac))
-        {
-                settings.sync();
-                return settings.status() == QSettings::NoError;
-        }
+        if(!registered_hosts_storage_ready)
+                return false;
+
+        const HostMAC removed_host_mac = mac;
 
         const QByteArray removed_mac(
-                reinterpret_cast<const char *>(mac.GetMAC()), 6);
+                reinterpret_cast<const char *>(
+                    removed_host_mac.GetMAC()), 6);
 
-        registered_hosts.remove(mac);
+        if(registered_hosts.contains(removed_host_mac))
+        {
+                auto updated = registered_hosts;
+                updated.remove(removed_host_mac);
+
+                if(!SaveRegisteredHosts(updated))
+                        return false;
+
+                registered_hosts = updated;
+        }
+
         RebuildRegisteredHostIndexes();
 
         // Clear automatic connection to the removed console.
@@ -2307,7 +2392,7 @@ bool Settings::RemoveRegisteredHost(const HostMAC &mac)
 
         for(auto it = manual_hosts.begin(); it != manual_hosts.end(); ++it)
         {
-                if(it.value().GetMAC() == mac)
+                if(it.value().GetMAC() == removed_host_mac)
                 {
                         it.value() = ManualHost(
                                 it.value().GetID(),
@@ -2318,8 +2403,6 @@ bool Settings::RemoveRegisteredHost(const HostMAC &mac)
                         manual_hosts_changed = true;
                 }
         }
-
-        SaveRegisteredHosts();
 
         if(manual_hosts_changed)
                 SaveManualHosts();

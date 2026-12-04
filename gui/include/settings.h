@@ -220,8 +220,10 @@ class Settings : public QObject
 		QMap<int, ManualHost> manual_hosts;
 		int manual_hosts_id_next;
 
-		void LoadRegisteredHosts(QSettings *qsettings = nullptr);
-		void SaveRegisteredHosts(QSettings *qsettings = nullptr);
+		void LoadRegisteredHosts();
+		bool SaveRegisteredHosts(
+                    const QMap<HostMAC, RegisteredHost> &hosts);
+                bool registered_hosts_storage_ready = false;
                 void RebuildRegisteredHostIndexes();
                 quint64 psn_credentials_revision = 0;
 
@@ -719,7 +721,7 @@ class Settings : public QObject
 		void PlaceboSettingsApply();
 
 		QList<RegisteredHost> GetRegisteredHosts() const			{ return registered_hosts.values(); }
-		void AddRegisteredHost(const RegisteredHost &host);
+		bool AddRegisteredHost(const RegisteredHost &host);
 		bool RemoveRegisteredHost(const HostMAC &mac);
 		bool GetRegisteredHostRegistered(const HostMAC &mac) const	{ return registered_hosts.contains(mac); }
 		RegisteredHost GetRegisteredHost(const HostMAC &mac) const	{ return registered_hosts[mac]; }

@@ -7,6 +7,7 @@
 
 #include <QMetaType>
 #include <QString>
+#include <QJsonObject>
 
 class QSettings;
 
@@ -81,8 +82,8 @@ class RegisteredHost
 		const QByteArray GetRPKey() const		{ return QByteArray((const char *)rp_key, sizeof(rp_key)); }
 		const QString GetConsolePin() const				{ return console_pin; }
 
-		void SaveToSettings(QSettings *settings) const;
-		static RegisteredHost LoadFromSettings(QSettings *settings);
+		QJsonObject ToJson() const;
+		static bool FromJson(const QJsonObject &object, RegisteredHost &host);
 };
 
 class ManualHost

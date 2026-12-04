@@ -1,3 +1,5 @@
+#include <QPointer>
+
 #include "qmlbackend.h"
 #include <qtlogadapter.h>
 #include "qmlsettings.h"
@@ -1278,8 +1280,15 @@ void QmlBackend::setConsolePin(int index, QString console_pin)
     auto server = displayServerAt(index);
     if (!server.valid)
         return;
-    server.registered_host.SetConsolePin(server.registered_host, std::move(console_pin));
-    settings->AddRegisteredHost(server.registered_host);
+    if(!server.registered)
+        return;
+
+    server.registered_host.SetConsolePin(
+        server.registered_host, std::move(console_pin));
+
+    if(!settings->AddRegisteredHost(server.registered_host))
+        emit error(tr("Storage error"),
+                   tr("Unable to save the console PIN securely."));
 }
 
 void QmlBackend::addManualHost(int index, const QString &address)
@@ -1373,12 +1382,35 @@ bool QmlBackend::registerHost(const QString &host, const QString &psn_id, const 
 
         regist_dialog_server = {};
     });
-    connect(regist, &QmlRegist::success, this, [this, host, callback](const RegisteredHost &rhost) {
-        QJSValue cb = callback;
-        if (cb.isCallable())
-            cb.call({QString(), true, true});
+    const QPointer<Settings> registration_settings(settings);
 
-        settings->AddRegisteredHost(rhost);
+    connect(regist, &QmlRegist::success, this,
+        [this, host, callback, registration_settings]
+        (const RegisteredHost &rhost) {
+
+        QJSValue cb = callback;
+
+        if(registration_settings.isNull() ||
+           registration_settings.data() != settings)
+        {
+            if(cb.isCallable())
+                cb.call({QString(), false, true});
+
+            regist_dialog_server = {};
+            return;
+        }
+
+        if(!settings->AddRegisteredHost(rhost))
+        {
+            emit error(tr("Storage error"),
+                       tr("Unable to save console credentials securely."));
+
+            if(cb.isCallable())
+                cb.call({QString(), false, true});
+
+            regist_dialog_server = {};
+            return;
+        }
         if(regist_dialog_server.discovered == false)
         {
             ManualHost manual_host = regist_dialog_server.manual_host;
@@ -1387,6 +1419,9 @@ bool QmlBackend::registerHost(const QString &host, const QString &psn_id, const 
             manual_host.Register(rhost);
             settings->SetManualHost(manual_host);
         }
+
+        if(cb.isCallable())
+            cb.call({QString(), true, true});
     });
     return true;
 }
@@ -1445,7 +1480,13 @@ void QmlBackend::finishAutoRegister(const ChiakiRegisteredHost &host)
         emit error(tr("PS4 Console Not Main"), tr("Can't proceed...%1 is not your main PS4 console in PSN").arg(regist_dialog_server.discovery_host.host_name));
         return;
     }
-    settings->AddRegisteredHost(host);
+    if(!settings->AddRegisteredHost(host))
+    {
+        emit error(tr("Storage error"),
+                   tr("Unable to save console credentials securely."));
+        return;
+    }
+
     setConnectState(PsnConnectState::RegistrationFinished);
     updatePsnHosts();
 }

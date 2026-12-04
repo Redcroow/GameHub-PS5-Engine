@@ -5,6 +5,8 @@
 #include <QSettings>
 
 RegisteredHost::RegisteredHost()
+        : target(static_cast<ChiakiTarget>(0)),
+          rp_key_type(0)
 {
 	memset(rp_regist_key, 0, sizeof(rp_regist_key));
 	memset(rp_key, 0, sizeof(rp_key));
@@ -45,42 +47,109 @@ void RegisteredHost::SetConsolePin(RegisteredHost &host, QString console_pin)
 	host.console_pin = console_pin.toUtf8().constData();
 }
 
-void RegisteredHost::SaveToSettings(QSettings *settings) const
+QJsonObject RegisteredHost::ToJson() const
 {
-	settings->setValue("target", (int)target);
-	settings->setValue("ap_ssid", ap_ssid);
-	settings->setValue("ap_bssid", ap_bssid);
-	settings->setValue("ap_key", ap_key);
-	settings->setValue("ap_name", ap_name);
-	settings->setValue("server_nickname", server_nickname);
-	settings->setValue("server_mac", QByteArray((const char *)server_mac.GetMAC(), 6));
-	settings->setValue("rp_regist_key", QByteArray(rp_regist_key, sizeof(rp_regist_key)));
-	settings->setValue("rp_key_type", rp_key_type);
-	settings->setValue("rp_key", QByteArray((const char *)rp_key, sizeof(rp_key)));
-	settings->setValue("console_pin", console_pin);
+    return {
+        {"target", static_cast<int>(target)},
+        {"ap_ssid", ap_ssid},
+        {"ap_bssid", ap_bssid},
+        {"ap_key", ap_key},
+        {"ap_name", ap_name},
+        {"server_nickname", server_nickname},
+        {"server_mac", server_mac.ToString()},
+        {"rp_regist_key", QString::fromLatin1(
+            GetRPRegistKey().toBase64())},
+        {"rp_key_type", static_cast<qint64>(rp_key_type)},
+        {"rp_key", QString::fromLatin1(
+            GetRPKey().toBase64())},
+        {"console_pin", console_pin}
+    };
 }
 
-RegisteredHost RegisteredHost::LoadFromSettings(QSettings *settings)
+bool RegisteredHost::FromJson(
+    const QJsonObject &object, RegisteredHost &host)
 {
-	RegisteredHost r;
-	r.target = (ChiakiTarget)settings->value("target").toInt();
-	r.ap_ssid = settings->value("ap_ssid").toString();
-	r.ap_bssid = settings->value("ap_bssid").toString();
-	r.ap_key = settings->value("ap_key").toString();
-	r.ap_name = settings->value("ap_name").toString();
-	r.server_nickname = settings->value("server_nickname").toString();
-	auto server_mac = settings->value("server_mac").toByteArray();
-	if(server_mac.size() == 6)
-		r.server_mac = HostMAC((const uint8_t *)server_mac.constData());
-	auto rp_regist_key = settings->value("rp_regist_key").toByteArray();
-	if(rp_regist_key.size() == sizeof(r.rp_regist_key))
-		memcpy(r.rp_regist_key, rp_regist_key.constData(), sizeof(r.rp_regist_key));
-	r.rp_key_type = settings->value("rp_key_type").toUInt();
-	auto rp_key = settings->value("rp_key").toByteArray();
-	if(rp_key.size() == sizeof(r.rp_key))
-		memcpy(r.rp_key, rp_key.constData(), sizeof(r.rp_key));
-	r.console_pin = settings->value("console_pin").toString();
-	return r;
+    const int target = object.value("target").toInt(-1);
+
+    switch(target)
+    {
+        case CHIAKI_TARGET_PS4_8:
+        case CHIAKI_TARGET_PS4_9:
+        case CHIAKI_TARGET_PS4_10:
+        case CHIAKI_TARGET_PS5_1:
+            break;
+
+        default:
+            return false;
+    }
+
+    for(const char *field : {
+        "ap_ssid", "ap_bssid", "ap_key", "ap_name",
+        "server_nickname", "server_mac", "rp_regist_key",
+        "rp_key", "console_pin"
+    })
+    {
+        if(!object.value(QLatin1String(field)).isString())
+            return false;
+    }
+
+    const QByteArray mac_text =
+        object.value("server_mac").toString().toLatin1();
+
+    const QByteArray mac = QByteArray::fromHex(mac_text);
+
+    if(mac.size() != 6 || mac.toHex() != mac_text ||
+       mac == QByteArray(6, char(0)))
+        return false;
+
+    const QByteArray regist_text =
+        object.value("rp_regist_key").toString().toLatin1();
+
+    const QByteArray regist_key =
+        QByteArray::fromBase64(regist_text);
+
+    const QByteArray key_text =
+        object.value("rp_key").toString().toLatin1();
+
+    const QByteArray key = QByteArray::fromBase64(key_text);
+
+    if(regist_key.size() != sizeof(host.rp_regist_key) ||
+       key.size() != sizeof(host.rp_key) ||
+       regist_key.toBase64() != regist_text ||
+       key.toBase64() != key_text)
+        return false;
+
+    const qint64 key_type =
+        object.value("rp_key_type").toInteger(-1);
+
+    if(key_type < 0 || key_type > 0xffffffffLL)
+        return false;
+
+    RegisteredHost result;
+
+    result.target = static_cast<ChiakiTarget>(target);
+    result.ap_ssid = object.value("ap_ssid").toString();
+    result.ap_bssid = object.value("ap_bssid").toString();
+    result.ap_key = object.value("ap_key").toString();
+    result.ap_name = object.value("ap_name").toString();
+    result.server_nickname =
+        object.value("server_nickname").toString();
+
+    result.server_mac = HostMAC(
+        reinterpret_cast<const uint8_t *>(mac.constData()));
+
+    memcpy(result.rp_regist_key, regist_key.constData(),
+           sizeof(result.rp_regist_key));
+
+    memcpy(result.rp_key, key.constData(),
+           sizeof(result.rp_key));
+
+    result.rp_key_type = static_cast<uint32_t>(key_type);
+    result.console_pin = object.value("console_pin").toString();
+
+    host = result;
+
+    return true;
 }
 
 void HiddenHost::SaveToSettings(QSettings *settings) const

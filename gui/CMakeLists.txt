@@ -264,6 +264,11 @@ if(CHIAKI_ENABLE_TESTS)
         PkgConfig::LIBPLACEBO
     )
 
+    if(WIN32 AND NOT CHIAKI_USE_SYSTEM_CURL AND NOT CHIAKI_LIB_ENABLE_MBEDTLS)
+        add_executable(gamehub-schannel-tls-test tests/schannel_tls_test.c)
+        target_link_libraries(gamehub-schannel-tls-test PRIVATE chiaki-lib)
+    endif()
+
     add_executable(gamehub-qt-tls-test
         tests/qt_tls_test.cpp
         include/jsonrequester.h

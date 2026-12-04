@@ -2,6 +2,8 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QTimer>
+#include <QSslConfiguration>
+#include <QSslSocket>
 
 namespace {
 constexpr int kRequestTimeoutMs = 10000;
@@ -32,8 +34,33 @@ void JsonRequester::makeGetRequest(const QString& url, const QString& authHeader
 
 void JsonRequester::makeRequest(bool post, const QString& url, const QString& authHeader, const QString contentType,
                                 const QString body) {
-    QUrl q_url(url);
+    const QUrl q_url(url);
+
+    if(!q_url.isValid() ||
+       q_url.scheme() != QStringLiteral("https") ||
+       q_url.host().isEmpty() ||
+       !q_url.userInfo().isEmpty())
+    {
+        emit requestError(
+            url,
+            QStringLiteral("Invalid secure request URL."),
+            QNetworkReply::ProtocolFailure);
+
+        return;
+    }
+
     QNetworkRequest request(q_url);
+
+    auto ssl = request.sslConfiguration();
+
+    ssl.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    ssl.setProtocol(QSsl::TlsV1_2OrLater);
+
+    request.setSslConfiguration(ssl);
+
+    request.setAttribute(
+        QNetworkRequest::RedirectPolicyAttribute,
+        QNetworkRequest::ManualRedirectPolicy);
     request.setRawHeader("Authorization", authHeader.toUtf8());
     request.setRawHeader("Content-Type", contentType.toUtf8());
 
@@ -63,10 +90,24 @@ void JsonRequester::onRequestFinished(QNetworkReply* reply) {
     currentReplies.remove(reply);
 
     if (reply->error() == QNetworkReply::NoError) {
-        const QByteArray data = reply->readAll();
-        const QJsonDocument jsonDocument = QJsonDocument::fromJson(data);
+        const int status = reply->attribute(
+            QNetworkRequest::HttpStatusCodeAttribute).toInt();
 
-        emit requestFinished(url, jsonDocument);
+        if(status < 200 || status >= 300)
+        {
+            emit requestError(
+                url,
+                QStringLiteral("Unexpected HTTP response."),
+                QNetworkReply::ProtocolFailure);
+        }
+        else
+        {
+            const QByteArray data = reply->readAll();
+            const QJsonDocument jsonDocument =
+                QJsonDocument::fromJson(data);
+
+            emit requestFinished(url, jsonDocument);
+        }
     } else {
         const bool timedOut = reply->property("timed_out").toBool();
         const QString errorString = timedOut ? QStringLiteral("Request timed out") : reply->errorString();

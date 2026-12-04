@@ -264,6 +264,20 @@ if(CHIAKI_ENABLE_TESTS)
         PkgConfig::LIBPLACEBO
     )
 
+    add_executable(gamehub-qt-tls-test
+        tests/qt_tls_test.cpp
+        include/jsonrequester.h
+        src/jsonrequester.cpp
+    )
+
+    target_include_directories(gamehub-qt-tls-test
+        PRIVATE include
+    )
+
+    target_link_libraries(gamehub-qt-tls-test
+        PRIVATE Qt::Core Qt::Network
+    )
+
     add_executable(gamehub-psn-credentials-test
         tests/psn_credentials_test.cpp
         include/psnaccountid.h

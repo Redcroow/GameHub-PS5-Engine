@@ -1,3 +1,12 @@
+#include <securestorage.h>
+#include <QCryptographicHash>
+#include <QFileInfo>
+#include <QDir>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QDateTime>
+#include <QDebug>
+
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <settings.h>
@@ -262,6 +271,60 @@ static void MigrateControllerMappings(QSettings *settings)
 	settings->endArray();
 }
 
+namespace
+{
+
+GameHub::SecureStorage PsnStorage(const QSettings &settings)
+{
+    return GameHub::SecureStorage(
+        QDir(QFileInfo(settings.fileName()).absolutePath())
+            .filePath("secure-storage"));
+}
+
+QString PsnStorageKey(const QSettings &settings)
+{
+    QString profile = QFileInfo(settings.fileName()).fileName();
+
+#ifdef Q_OS_WIN
+    profile = profile.toCaseFolded();
+#endif
+
+    return QStringLiteral("psn-v1-") +
+        QString::fromLatin1(
+            QCryptographicHash::hash(
+                profile.toUtf8(),
+                QCryptographicHash::Sha256).toHex());
+}
+
+bool PurgeLegacyPsnCredentials(QSettings &settings)
+{
+    settings.remove("settings/psn_auth_token");
+    settings.remove("settings/psn_refresh_token");
+    settings.remove("settings/psn_auth_token_expiry");
+    settings.remove("settings/psn_account_id");
+
+    settings.sync();
+
+    return settings.status() == QSettings::NoError;
+}
+
+bool ValidPsnCredentials(
+    const PsnCredentials &credentials,
+    const QString &time_format)
+{
+    const QByteArray account = credentials.accountId.toLatin1();
+    const QByteArray decoded = QByteArray::fromBase64(account);
+
+    return !credentials.accessToken.trimmed().isEmpty() &&
+           !credentials.refreshToken.trimmed().isEmpty() &&
+           QDateTime::fromString(
+               credentials.expiry, time_format).isValid() &&
+           decoded.size() == 8 &&
+           decoded.toBase64() == account;
+}
+
+}
+
 Settings::Settings(const QString &conf, QObject *parent) : QObject(parent),
 	time_format("yyyy-MM-dd HH:mm:ss t"),
 	settings(QSettings::IniFormat, QSettings::UserScope, QCoreApplication::organizationName(), conf.isEmpty() ? QCoreApplication::applicationName() : QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), conf)),
@@ -285,6 +348,18 @@ Settings::Settings(const QString &conf, QObject *parent) : QObject(parent),
 	LoadProfiles();
 	InitializePlaceboSettings(&placebo_settings);
 	MigrateLegacyFrameMixerSetting(&settings, &placebo_settings, &profiles);
+
+        const bool legacy_removed =
+                PurgeLegacyPsnCredentials(settings);
+
+        const bool default_legacy_removed =
+                PurgeLegacyPsnCredentials(default_settings);
+
+        if(!legacy_removed || !default_legacy_removed)
+                qWarning("Failed to remove legacy PSN settings.");
+
+        connect(this, &Settings::CurrentProfileChanged,
+                this, [this]() { ++psn_credentials_revision; });
 }
 
 
@@ -840,35 +915,101 @@ void Settings::SetEchoSuppressLevel(int reduceby)
 }
 #endif
 
-QString Settings::GetPsnAuthToken() const
+PsnCredentials Settings::GetPsnCredentials() const
 {
-	return settings.value("settings/psn_auth_token").toString();
+    const auto result =
+        PsnStorage(settings).Read(PsnStorageKey(settings));
+
+    if(result.status != GameHub::SecureStorageStatus::Ok)
+        return {};
+
+    QJsonParseError error{};
+    const auto document =
+        QJsonDocument::fromJson(result.data, &error);
+
+    if(error.error != QJsonParseError::NoError ||
+       !document.isObject())
+        return {};
+
+    const auto object = document.object();
+
+    if(object.value("version").toInt() != 1)
+        return {};
+
+    const PsnCredentials credentials{
+        object.value("access_token").toString(),
+        object.value("refresh_token").toString(),
+        object.value("expiry").toString(),
+        object.value("account_id").toString()
+    };
+
+    return ValidPsnCredentials(credentials, GetTimeFormat())
+        ? credentials
+        : PsnCredentials{};
 }
 
-void Settings::SetPsnAuthToken(QString auth_token)
+bool Settings::StorePsnCredentials(
+    const PsnCredentials &credentials)
 {
-	settings.setValue("settings/psn_auth_token", auth_token);
+    if(!ValidPsnCredentials(credentials, GetTimeFormat()))
+        return false;
+
+    if(!PurgeLegacyPsnCredentials(settings))
+        return false;
+
+    const QJsonObject object{
+        {"version", 1},
+        {"access_token", credentials.accessToken},
+        {"refresh_token", credentials.refreshToken},
+        {"expiry", credentials.expiry},
+        {"account_id", credentials.accountId}
+    };
+
+    const auto status = PsnStorage(settings).Store(
+        PsnStorageKey(settings),
+        QJsonDocument(object).toJson(QJsonDocument::Compact));
+
+    if(status != GameHub::SecureStorageStatus::Ok)
+        return false;
+
+    ++psn_credentials_revision;
+    return true;
 }
+
+bool Settings::ClearPsnCredentials()
+{
+    ++psn_credentials_revision;
+
+    const auto status =
+        PsnStorage(settings).Remove(PsnStorageKey(settings));
+
+    const bool legacy_removed =
+        PurgeLegacyPsnCredentials(settings);
+
+    return legacy_removed &&
+           status == GameHub::SecureStorageStatus::Ok;
+}
+
+QString Settings::GetPsnAuthToken() const
+{
+    return GetPsnCredentials().accessToken;
+}
+
+
 
 QString Settings::GetPsnRefreshToken() const
 {
-	return settings.value("settings/psn_refresh_token").toString();
+    return GetPsnCredentials().refreshToken;
 }
 
-void Settings::SetPsnRefreshToken(QString refresh_token)
-{
-	settings.setValue("settings/psn_refresh_token", refresh_token);
-}
+
 
 QString Settings::GetPsnAuthTokenExpiry() const
 {
-	return settings.value("settings/psn_auth_token_expiry").toString();
+    return GetPsnCredentials().expiry;
 }
 
-void Settings::SetPsnAuthTokenExpiry(QString expiry_date)
-{
-	settings.setValue("settings/psn_auth_token_expiry", expiry_date);
-}
+
 
 QString Settings::GetCurrentProfile() const
 {
@@ -994,13 +1135,10 @@ void Settings::SetStreamMenuShortcut4(uint button) {
 
 QString Settings::GetPsnAccountId() const
 {
-	return settings.value("settings/psn_account_id").toString();
+    return GetPsnCredentials().accountId;
 }
 
-void Settings::SetPsnAccountId(QString account_id)
-{
-	settings.setValue("settings/psn_account_id", account_id);
-}
+
 
 ChiakiConnectVideoProfile Settings::GetVideoProfileLocalPS4()
 {
@@ -2046,6 +2184,19 @@ void Settings::SaveProfiles()
 void Settings::DeleteProfile(QString profile)
 {
 	QSettings delete_profile(QSettings::IniFormat, QSettings::UserScope, QCoreApplication::organizationName(), QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), profile));
+	delete_profile.setFallbacksEnabled(false);
+
+	if(PsnStorage(delete_profile).Remove(PsnStorageKey(delete_profile))
+	        != GameHub::SecureStorageStatus::Ok ||
+	   !PurgeLegacyPsnCredentials(delete_profile))
+	{
+	    qWarning("Failed to remove profile PSN credentials.");
+	    return;
+	}
+
+	if(PsnStorageKey(delete_profile) == PsnStorageKey(settings))
+	    ++psn_credentials_revision;
+
 	registered_hosts.clear();
 	manual_hosts.clear();
 	controller_mappings.clear();

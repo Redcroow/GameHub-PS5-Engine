@@ -76,10 +76,10 @@ class QmlSettings : public QObject
     Q_PROPERTY(bool portGuessingEnabled READ portGuessingEnabled WRITE setPortGuessingEnabled NOTIFY portGuessingEnabledChanged)
     Q_PROPERTY(int portGuessCount READ portGuessCount WRITE setPortGuessCount NOTIFY portGuessCountChanged)
     Q_PROPERTY(int portGuessSocketCount READ portGuessSocketCount WRITE setPortGuessSocketCount NOTIFY portGuessSocketCountChanged)
-    Q_PROPERTY(QString psnRefreshToken READ psnRefreshToken WRITE setPsnRefreshToken NOTIFY psnRefreshTokenChanged)
-    Q_PROPERTY(QString psnAuthToken READ psnAuthToken WRITE setPsnAuthToken NOTIFY psnAuthTokenChanged)
-    Q_PROPERTY(QString psnAuthTokenExpiry READ psnAuthTokenExpiry WRITE setPsnAuthTokenExpiry NOTIFY psnAuthTokenExpiryChanged)
-    Q_PROPERTY(QString psnAccountId READ psnAccountId WRITE setPsnAccountId NOTIFY psnAccountIdChanged)
+    Q_PROPERTY(QString psnRefreshToken READ psnRefreshToken NOTIFY psnRefreshTokenChanged)
+    Q_PROPERTY(QString psnAuthToken READ psnAuthToken NOTIFY psnAuthTokenChanged)
+    Q_PROPERTY(QString psnAuthTokenExpiry READ psnAuthTokenExpiry NOTIFY psnAuthTokenExpiryChanged)
+    Q_PROPERTY(QString psnAccountId READ psnAccountId NOTIFY psnAccountIdChanged)
     Q_PROPERTY(bool mouseTouchEnabled READ mouseTouchEnabled WRITE setMouseTouchEnabled NOTIFY mouseTouchEnabledChanged)
     Q_PROPERTY(bool keyboardEnabled READ keyboardEnabled WRITE setKeyboardEnabled NOTIFY keyboardEnabledChanged)
     Q_PROPERTY(bool dpadTouchEnabled READ dpadTouchEnabled WRITE setDpadTouchEnabled NOTIFY dpadTouchEnabledChanged)
@@ -533,16 +533,17 @@ public:
     void setPlaceboToneMappingContrastSmoothness(float smoothness);
 
     QString psnAuthToken() const;
-    void setPsnAuthToken(const QString &auth_token);
+    Q_INVOKABLE bool clearPsnCredentials();
+
 
     QString psnRefreshToken() const;
-    void setPsnRefreshToken(const QString &refresh_token);
+
 
     QString psnAuthTokenExpiry() const;
-    void setPsnAuthTokenExpiry(const QString &expiry);
+
 
     QString psnAccountId() const;
-    void setPsnAccountId(const QString &account_id);
+
 
     bool mouseTouchEnabled() const;
     void setMouseTouchEnabled(bool enabled);

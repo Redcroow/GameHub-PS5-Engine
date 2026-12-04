@@ -532,10 +532,8 @@ Item {
         }
 
         function onPsnCredsExpired() {
-            Chiaki.settings.psnRefreshToken = ""
-            Chiaki.settings.psnAuthToken = ""
-            Chiaki.settings.psnAuthTokenExpiry = ""
-            Chiaki.settings.psnAccountId = ""
+            if (!Chiaki.settings.clearPsnCredentials())
+                return;
             root.showPSNTokenDialog(true);
         }
 

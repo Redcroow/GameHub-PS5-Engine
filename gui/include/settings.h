@@ -193,6 +193,14 @@ enum class PlaceboToneMappingMetadata {
 	CieY
 };
 
+struct PsnCredentials
+{
+    QString accessToken;
+    QString refreshToken;
+    QString expiry;
+    QString accountId;
+};
+
 class Settings : public QObject
 {
 	Q_OBJECT
@@ -215,6 +223,7 @@ class Settings : public QObject
 		void LoadRegisteredHosts(QSettings *qsettings = nullptr);
 		void SaveRegisteredHosts(QSettings *qsettings = nullptr);
                 void RebuildRegisteredHostIndexes();
+                quint64 psn_credentials_revision = 0;
 
 		void LoadHiddenHosts(QSettings *qsettings = nullptr);
 		void SaveHiddenHosts(QSettings *qsettings = nullptr);
@@ -405,7 +414,7 @@ class Settings : public QObject
 		 */
 		unsigned int GetAudioBufferSize() const;
 		void SetAudioBufferSize(unsigned int size);
-		
+
 		QString GetAudioOutDevice() const;
 		void SetAudioOutDevice(QString device_name);
 
@@ -423,13 +432,19 @@ class Settings : public QObject
 		void SetPortGuessSocketCount(int count);
 
 		QString GetPsnAuthToken() const;
-		void SetPsnAuthToken(QString auth_token);
+		PsnCredentials GetPsnCredentials() const;
+                bool StorePsnCredentials(const PsnCredentials &credentials);
+                bool ClearPsnCredentials();
+                quint64 GetPsnCredentialsRevision() const
+                {
+                    return psn_credentials_revision;
+                }
 
 		QString GetPsnRefreshToken() const;
-		void SetPsnRefreshToken(QString refresh_token);
+
 
 		QString GetPsnAuthTokenExpiry() const;
-		void SetPsnAuthTokenExpiry(QString expiry_date);
+
 
 		QString GetCurrentProfile() const;
 		void SetCurrentProfile(QString profile);
@@ -476,7 +491,7 @@ class Settings : public QObject
 		void DeleteProfile(QString profile);
 
 		QString GetPsnAccountId() const;
-		void SetPsnAccountId(QString account_id);
+
 
 		QString GetTimeFormat() const     { return time_format; }
 		void ClearKeyMapping();
@@ -507,7 +522,7 @@ class Settings : public QObject
 
 		PlaceboUpscaler GetPlaceboPlaneUpscaler() const;
 		void SetPlaceboPlaneUpscaler(PlaceboUpscaler upscaler);
-		
+
 		PlaceboDownscaler GetPlaceboDownscaler() const;
 		void SetPlaceboDownscaler(PlaceboDownscaler downscaler);
 
@@ -547,16 +562,16 @@ class Settings : public QObject
 
 		float GetPlaceboDebandRadius() const;
 		void SetPlaceboDebandRadius(float radius);
-		
+
 		float GetPlaceboDebandGrain() const;
 		void SetPlaceboDebandGrain(float grain);
-		
+
 		bool GetPlaceboSigmoidEnabled() const;
 		void SetPlaceboSigmoidEnabled(bool enabled);
 
 		PlaceboSigmoidPreset GetPlaceboSigmoidPreset() const;
 		void SetPlaceboSigmoidPreset(PlaceboSigmoidPreset preset);
-		
+
 		float GetPlaceboSigmoidCenter() const;
 		void SetPlaceboSigmoidCenter(float center);
 

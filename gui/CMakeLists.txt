@@ -256,8 +256,38 @@ if(CHIAKI_ENABLE_TESTS)
 
     target_link_libraries(gamehub-console-dissociation-test
         PRIVATE
+        gamehub-secure-storage
         Qt::Core
         Qt::Gui
+        chiaki-lib
+        SDL2::SDL2
+        PkgConfig::LIBPLACEBO
+    )
+
+    add_executable(gamehub-psn-credentials-test
+        tests/psn_credentials_test.cpp
+        include/psnaccountid.h
+        src/psnaccountid.cpp
+        include/psntoken.h
+        src/psntoken.cpp
+        include/jsonrequester.h
+        src/jsonrequester.cpp
+        include/settings.h
+        src/settings.cpp
+        include/host.h
+        src/host.cpp
+    )
+
+    target_include_directories(gamehub-psn-credentials-test
+        PRIVATE include
+    )
+
+    target_link_libraries(gamehub-psn-credentials-test
+        PRIVATE
+        gamehub-secure-storage
+        Qt::Core
+        Qt::Gui
+        Qt::Network
         chiaki-lib
         SDL2::SDL2
         PkgConfig::LIBPLACEBO
@@ -283,6 +313,7 @@ if(CHIAKI_ENABLE_TESTS)
 
     target_link_libraries(gamehub-psn-error-test
         PRIVATE
+        gamehub-secure-storage
         Qt::Core
         Qt::Gui
         Qt::Network

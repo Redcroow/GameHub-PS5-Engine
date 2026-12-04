@@ -6,6 +6,7 @@
 #include <QTemporaryDir>
 #include <QDirIterator>
 #include <QSettings>
+#include <QDateTime>
 
 #include <cstdio>
 #include <cstring>
@@ -138,9 +139,17 @@ int main(int argc, char **argv)
         settings.AddRegisteredHost(keep);
         settings.AddRegisteredHost(remove);
 
-        settings.SetPsnAuthToken("FAKE_TEST_ACCESS");
-        settings.SetPsnRefreshToken("FAKE_TEST_REFRESH");
-        settings.SetPsnAccountId("FAKE_TEST_ACCOUNT");
+#ifdef Q_OS_WIN
+        ok &= Check(
+            settings.StorePsnCredentials({
+                "FAKE_TEST_ACCESS",
+                "FAKE_TEST_REFRESH",
+                QDateTime::currentDateTime().addSecs(3600)
+                    .toString(settings.GetTimeFormat()),
+                "AQAAAAAAAAA="
+            }),
+            "Fake PSN credentials stored securely");
+#endif
         settings.SetAudioVolume(73);
 
         settings.SetAutoConnectHost(
@@ -186,11 +195,13 @@ int main(int argc, char **argv)
             settings.GetManualHost(manual_id).GetHost() == "192.0.2.10",
             "Manual address preserved and detached");
 
+#ifdef Q_OS_WIN
         ok &= Check(
             settings.GetPsnAuthToken() == "FAKE_TEST_ACCESS" &&
             settings.GetPsnRefreshToken() == "FAKE_TEST_REFRESH" &&
-            settings.GetPsnAccountId() == "FAKE_TEST_ACCOUNT",
+            settings.GetPsnAccountId() == "AQAAAAAAAAA=",
             "PSN account preserved");
+#endif
 
         ok &= Check(
             settings.GetAudioVolume() == 73,

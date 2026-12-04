@@ -8,10 +8,21 @@ PSNAccountID::PSNAccountID(Settings *settings, QObject *parent)
     : QObject(parent)
     , settings(settings)
 {
+    bound_to_settings = settings != nullptr;
+    if(settings)
+        request_revision = settings->GetPsnCredentialsRevision();
     basicAuthHeader = JsonRequester::generateBasicAuthHeader(PSNAuth::CLIENT_ID, PSNAuth::CLIENT_SECRET);
 }
 
 void PSNAccountID::GetPsnAccountId(QString redirectCode) {
+    if(!settings)
+    {
+        emit Finished();
+        return;
+    }
+
+    pending = {};
+    request_revision = settings->GetPsnCredentialsRevision();
     QString body = QString("grant_type=authorization_code&code=%1&scope=psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update&redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect&").arg(redirectCode);
     JsonRequester* requester = new JsonRequester(this);
     connect(requester, &JsonRequester::requestFinished, this, &PSNAccountID::handleAccessTokenResponse);
@@ -19,7 +30,15 @@ void PSNAccountID::GetPsnAccountId(QString redirectCode) {
     requester->makePostRequest(PSNAuth::TOKEN_URL, basicAuthHeader, "application/x-www-form-urlencoded", std::move(body));
 }
 
-void PSNAccountID::handleAccessTokenResponse(const QString& url, const QJsonDocument& jsonDocument) {
+void PSNAccountID::handleAccessTokenResponse(const QString& /*url*/, const QJsonDocument& jsonDocument) {
+    if(!settings ||
+       request_revision != settings->GetPsnCredentialsRevision())
+    {
+        pending = {};
+        emit Finished();
+        return;
+    }
+
     QJsonObject object = jsonDocument.object();
     QString access_token = object.value("access_token").toString();
     QString refresh_token = object.value("refresh_token").toString();
@@ -27,9 +46,19 @@ void PSNAccountID::handleAccessTokenResponse(const QString& url, const QJsonDocu
     auto secondsLeft = object.value("expires_in").toInt();
     QDateTime expiry = currentTime.addSecs(secondsLeft);
     QString access_token_expiry = expiry.toString(settings->GetTimeFormat());
-    settings->SetPsnAuthToken(access_token);
-    settings->SetPsnRefreshToken(std::move(refresh_token));
-    settings->SetPsnAuthTokenExpiry(std::move(access_token_expiry));
+    if(access_token.trimmed().isEmpty() ||
+       refresh_token.trimmed().isEmpty() ||
+       secondsLeft <= 0 ||
+       !expiry.isValid())
+    {
+        emit AccountIDError(QStringLiteral("Invalid PSN token response."));
+        emit Finished();
+        return;
+    }
+
+    pending.accessToken = access_token;
+    pending.refreshToken = refresh_token;
+    pending.expiry = access_token_expiry;
 
     QString accountInfoUrl = QString("%1/%2").arg(PSNAuth::TOKEN_URL).arg(access_token);
     JsonRequester* requester = new JsonRequester(this);
@@ -38,16 +67,64 @@ void PSNAccountID::handleAccessTokenResponse(const QString& url, const QJsonDocu
     requester->makeGetRequest(accountInfoUrl, basicAuthHeader, "application/json");
 }
 
-void PSNAccountID::handUserIDResponse(const QString& url, const QJsonDocument& jsonDocument) {
+void PSNAccountID::handUserIDResponse(const QString& /*url*/, const QJsonDocument& jsonDocument) {
+    if(!settings ||
+       request_revision != settings->GetPsnCredentialsRevision())
+    {
+        pending = {};
+        emit Finished();
+        return;
+    }
+
     QJsonObject object = jsonDocument.object();
     QString user_id = object.value("user_id").toString();
-    QByteArray byte_representation = to_bytes_little_endian(std::stoll(user_id.toStdString()), 8);
-    settings->SetPsnAccountId(byte_representation.toBase64());
-    emit AccountIDResponse(byte_representation.toBase64());
+    bool valid = false;
+    quint64 id = user_id.toULongLong(&valid, 10);
+
+    if(!valid || id == 0 || user_id != QString::number(id))
+    {
+        pending = {};
+        emit AccountIDError(QStringLiteral("Invalid PSN account ID."));
+        emit Finished();
+        return;
+    }
+
+    QByteArray bytes(8, '\0');
+
+    for(int i = 0; i < 8; ++i)
+    {
+        bytes[i] = static_cast<char>(id & 0xff);
+        id >>= 8;
+    }
+
+    pending.accountId = QString::fromLatin1(bytes.toBase64());
+
+    if(!settings->StorePsnCredentials(pending))
+    {
+        pending = {};
+        emit AccountIDError(QStringLiteral("Failed to store PSN credentials securely."));
+        emit Finished();
+        return;
+    }
+
+    const QString account_id = pending.accountId;
+    pending = {};
+
+    emit AccountIDResponse(account_id);
     emit Finished();
 }
 
 void PSNAccountID::handleErrorResponse(const QString& /*url*/, const QString& /*error*/, const QNetworkReply::NetworkError& err) {
+    pending = {};
+
+    if(bound_to_settings &&
+       (!settings ||
+        request_revision != settings->GetPsnCredentialsRevision()))
+    {
+        emit Finished();
+        return;
+    }
+
     emit AccountIDError(QStringLiteral("PSN authentication failed (network error %1).").arg(static_cast<int>(err)));
     emit Finished();
 }

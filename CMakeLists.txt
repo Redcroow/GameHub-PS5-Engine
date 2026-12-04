@@ -300,6 +300,17 @@ if(CHIAKI_ENABLE_TESTS)
             PROPERTIES TIMEOUT 60)
     endif()
 
+    if(TARGET gamehub-psn-credentials-test)
+        add_test(NAME gamehub-psn-credentials
+                 COMMAND gamehub-psn-credentials-test)
+
+        set_tests_properties(gamehub-psn-credentials
+            PROPERTIES
+                TIMEOUT 60
+                FAIL_REGULAR_EXPRESSION "FAKE_PSN_"
+        )
+    endif()
+
     if(TARGET gamehub-psn-error-test)
         add_test(NAME gamehub-psn-errors
                  COMMAND gamehub-psn-error-test)

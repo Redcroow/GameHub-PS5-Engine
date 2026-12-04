@@ -11,18 +11,24 @@ PSNToken::PSNToken(Settings *settings, QObject *parent)
     : QObject(parent)
     , settings(settings)
 {
+    bound_to_settings = settings != nullptr;
+    if(settings)
+        request_revision = settings->GetPsnCredentialsRevision();
     basicAuthHeader = JsonRequester::generateBasicAuthHeader(PSNAuth::CLIENT_ID, PSNAuth::CLIENT_SECRET);
 }
 
-void PSNToken::InitPsnToken(QString redirectCode) {
-    QString body = QString("grant_type=authorization_code&code=%1&scope=psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update&redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect&").arg(redirectCode);
-    JsonRequester* requester = new JsonRequester(this);
-    connect(requester, &JsonRequester::requestFinished, this, &PSNToken::handleAccessTokenResponse);
-    connect(requester, &JsonRequester::requestError, this, &PSNToken::handleErrorResponse);
-    requester->makePostRequest(PSNAuth::TOKEN_URL, basicAuthHeader, "application/x-www-form-urlencoded", std::move(body));
-}
 
 void PSNToken::RefreshPsnToken(QString refreshToken) {
+    if(!settings ||
+       refreshToken.isEmpty() ||
+       refreshToken != settings->GetPsnRefreshToken())
+    {
+        emit PSNTokenError(QStringLiteral("No valid PSN credentials."));
+        emit Finished();
+        return;
+    }
+
+    request_revision = settings->GetPsnCredentialsRevision();
     QString body = QString("grant_type=refresh_token&refresh_token=%1&scope=psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update&redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect&").arg(refreshToken);
     JsonRequester* requester = new JsonRequester(this);
     connect(requester, &JsonRequester::requestFinished, this, &PSNToken::handleAccessTokenResponse);
@@ -30,7 +36,14 @@ void PSNToken::RefreshPsnToken(QString refreshToken) {
     requester->makePostRequest(PSNAuth::TOKEN_URL, basicAuthHeader, "application/x-www-form-urlencoded", std::move(body));
 }
 
-void PSNToken::handleAccessTokenResponse(const QString& url, const QJsonDocument& jsonDocument) {
+void PSNToken::handleAccessTokenResponse(const QString& /*url*/, const QJsonDocument& jsonDocument) {
+    if(!settings ||
+       request_revision != settings->GetPsnCredentialsRevision())
+    {
+        emit Finished();
+        return;
+    }
+
     QJsonObject object = jsonDocument.object();
     QString access_token = object.value("access_token").toString();
     QString refresh_token = object.value("refresh_token").toString();
@@ -38,14 +51,45 @@ void PSNToken::handleAccessTokenResponse(const QString& url, const QJsonDocument
     auto secondsLeft = object.value("expires_in").toInt();
     QDateTime expiry = currentTime.addSecs(secondsLeft);
     QString access_token_expiry = expiry.toString(settings->GetTimeFormat());
-    settings->SetPsnAuthToken(std::move(access_token));
-    settings->SetPsnRefreshToken(std::move(refresh_token));
-    settings->SetPsnAuthTokenExpiry(std::move(access_token_expiry));
+    PsnCredentials credentials = settings->GetPsnCredentials();
+
+    if(!object.contains("refresh_token"))
+        refresh_token = credentials.refreshToken;
+
+    if(access_token.trimmed().isEmpty() ||
+       refresh_token.trimmed().isEmpty() ||
+       credentials.accountId.isEmpty() ||
+       secondsLeft <= 0 ||
+       !expiry.isValid())
+    {
+        emit PSNTokenError(QStringLiteral("Invalid PSN token refresh response."));
+        emit Finished();
+        return;
+    }
+
+    credentials.accessToken = access_token;
+    credentials.refreshToken = refresh_token;
+    credentials.expiry = access_token_expiry;
+
+    if(!settings->StorePsnCredentials(credentials))
+    {
+        emit PSNTokenError(QStringLiteral("Failed to store refreshed PSN credentials securely."));
+        emit Finished();
+        return;
+    }
     emit PSNTokenSuccess();
     emit Finished();
 }
 
 void PSNToken::handleErrorResponse(const QString& /*url*/, const QString& /*error*/, const QNetworkReply::NetworkError& err) {
+    if(bound_to_settings &&
+       (!settings ||
+        request_revision != settings->GetPsnCredentialsRevision()))
+    {
+        emit Finished();
+        return;
+    }
+
     emit PSNTokenError(QStringLiteral("PSN token request failed (network error %1).").arg(static_cast<int>(err)));
     if(err == QNetworkReply::ProtocolInvalidOperationError)
         emit UnauthorizedError();

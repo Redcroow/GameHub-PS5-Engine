@@ -250,6 +250,36 @@ if(CHIAKI_ENABLE_TESTS)
         PRIVATE gamehub-secure-storage
     )
 
+    add_executable(gamehub-discovery-merge-test
+        tests/discovery_merge_test.cpp
+        include/discoverymanager.h
+        src/discoverymanager.cpp
+        include/settings.h
+        src/settings.cpp
+        include/host.h
+        src/host.cpp
+    )
+
+    target_include_directories(gamehub-discovery-merge-test
+        PRIVATE include
+    )
+
+    target_link_libraries(gamehub-discovery-merge-test
+        PRIVATE
+        gamehub-secure-storage
+        Qt::Core
+        Qt::Gui
+        chiaki-lib
+        SDL2::SDL2
+        PkgConfig::LIBPLACEBO
+    )
+
+    if(WIN32)
+        target_link_libraries(gamehub-discovery-merge-test
+            PRIVATE iphlpapi ws2_32
+        )
+    endif()
+
     add_executable(gamehub-console-dissociation-test
         tests/console_dissociation_test.cpp
         include/settings.h

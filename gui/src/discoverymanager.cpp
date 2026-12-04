@@ -5,6 +5,7 @@
 #include <settings.h>
 
 #include <cstring>
+#include <QSet>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -34,6 +35,7 @@ HostMAC DiscoveryHost::GetHostMAC() const
 }
 
 static void DiscoveryServiceHostsCallback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
+static void DiscoveryServiceHostsIpv6Callback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
 static void DiscoveryServiceHostsManualCallback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
 
 DiscoveryManager::DiscoveryManager(QObject *parent) : QObject(parent)
@@ -218,7 +220,7 @@ void DiscoveryManager::SetActive(bool active)
 			options_ipv6.ping_ms = PING_MS;
 			options_ipv6.hosts_max = HOSTS_MAX;
 			options_ipv6.host_drop_pings = DROP_PINGS;
-			options_ipv6.cb = DiscoveryServiceHostsCallback;
+			options_ipv6.cb = DiscoveryServiceHostsIpv6Callback;
 			options_ipv6.cb_user = this;
 			struct sockaddr_in6 in_addr_ipv6 = {};
 			in_addr_ipv6.sin6_family = AF_INET6;
@@ -256,7 +258,8 @@ void DiscoveryManager::SetActive(bool active)
 		qDeleteAll(manual_services);
 		manual_services.clear();
 
-		hosts = {};
+		hosts_ipv4.clear();
+		hosts_ipv6.clear();
 		emit HostsUpdated();
 	}
 
@@ -303,20 +306,50 @@ void DiscoveryManager::SendWakeup(const QString &host, const QByteArray &regist_
 
 const QList<DiscoveryHost> DiscoveryManager::GetHosts() const
 {
-	QList<DiscoveryHost> ret = hosts;
-	QSet<QString> discovered_hosts;
-	for(const auto &host : std::as_const(ret))
-		discovered_hosts.insert(host.host_addr);
-	for(auto s : std::as_const(manual_services))
-		if(s->discovered && !discovered_hosts.contains(s->discovery_host.host_addr))
-			ret.append(s->discovery_host);
-	return ret;
+    QList<DiscoveryHost> ret = hosts_ipv4;
+    QSet<QString> discovered_hosts;
+    QSet<QString> discovered_ids;
+
+    for(const auto &host : std::as_const(ret))
+    {
+        discovered_hosts.insert(host.host_addr);
+        if(!host.host_id.isEmpty())
+            discovered_ids.insert(host.host_id.toLower());
+    }
+
+    for(const auto &host : hosts_ipv6)
+    {
+        const QString id = host.host_id.toLower();
+
+        if((!id.isEmpty() && discovered_ids.contains(id))
+            || discovered_hosts.contains(host.host_addr))
+            continue;
+
+        ret.append(host);
+        discovered_hosts.insert(host.host_addr);
+
+        if(!id.isEmpty())
+            discovered_ids.insert(id);
+    }
+
+    for(auto s : std::as_const(manual_services))
+        if(s->discovered && !discovered_hosts.contains(s->discovery_host.host_addr))
+            ret.append(s->discovery_host);
+
+    return ret;
 }
 
-void DiscoveryManager::DiscoveryServiceHosts(QList<DiscoveryHost> hosts)
+void DiscoveryManager::DiscoveryServiceHosts(bool ipv6, QList<DiscoveryHost> hosts)
 {
-	this->hosts = std::move(hosts);
-	emit HostsUpdated();
+    if(ipv6 ? !service_active_ipv6 : !service_active)
+        return;
+
+    if(ipv6)
+        hosts_ipv6 = std::move(hosts);
+    else
+        hosts_ipv4 = std::move(hosts);
+
+    emit HostsUpdated();
 }
 
 void DiscoveryManager::UpdateManualServices()
@@ -380,9 +413,9 @@ void DiscoveryManager::UpdateManualServices()
 class DiscoveryManagerPrivate
 {
 	public:
-		static void DiscoveryServiceHosts(DiscoveryManager *discovery_manager, const QList<DiscoveryHost> &hosts)
+		static void DiscoveryServiceHosts(DiscoveryManager *discovery_manager, bool ipv6, const QList<DiscoveryHost> &hosts)
 		{
-			QMetaObject::invokeMethod(discovery_manager, "DiscoveryServiceHosts", Qt::ConnectionType::QueuedConnection, Q_ARG(QList<DiscoveryHost>, hosts));
+			QMetaObject::invokeMethod(discovery_manager, "DiscoveryServiceHosts", Qt::ConnectionType::QueuedConnection, Q_ARG(bool, ipv6), Q_ARG(QList<DiscoveryHost>, hosts));
 		}
 
 		static void DiscoveryServiceManualHost(DiscoveryManager *discovery_manager)
@@ -415,7 +448,12 @@ static QList<DiscoveryHost> CreateHostsList(ChiakiDiscoveryHost *hosts, size_t h
 
 static void DiscoveryServiceHostsCallback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user)
 {
-	DiscoveryManagerPrivate::DiscoveryServiceHosts(reinterpret_cast<DiscoveryManager *>(user), CreateHostsList(hosts, hosts_count));
+	DiscoveryManagerPrivate::DiscoveryServiceHosts(reinterpret_cast<DiscoveryManager *>(user), false, CreateHostsList(hosts, hosts_count));
+}
+
+static void DiscoveryServiceHostsIpv6Callback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user)
+{
+    DiscoveryManagerPrivate::DiscoveryServiceHosts(reinterpret_cast<DiscoveryManager *>(user), true, CreateHostsList(hosts, hosts_count));
 }
 
 static void DiscoveryServiceHostsManualCallback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user)

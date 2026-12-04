@@ -295,6 +295,7 @@ if(CHIAKI_ENABLE_TESTS)
     if(TARGET gamehub-console-dissociation-test)
         add_test(NAME gamehub-console-dissociation
                  COMMAND gamehub-console-dissociation-test)
+        add_test(NAME gamehub-discovery-merge-test COMMAND gamehub-discovery-merge-test)
 
         set_tests_properties(gamehub-console-dissociation
             PROPERTIES TIMEOUT 60)

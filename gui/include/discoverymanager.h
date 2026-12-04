@@ -43,6 +43,7 @@ class DiscoveryManager : public QObject
 	Q_OBJECT
 
 	friend class DiscoveryManagerPrivate;
+		friend class DiscoveryManagerTestAccess;
 
 	private:
 		ChiakiLog log;
@@ -51,12 +52,13 @@ class DiscoveryManager : public QObject
 		ChiakiDiscoveryService service_ipv6;
 		bool service_active;
 		bool service_active_ipv6;
-		QList<DiscoveryHost> hosts;
+		QList<DiscoveryHost> hosts_ipv4;
+		QList<DiscoveryHost> hosts_ipv6;
 		Settings *settings = {};
 		QHash<QString, ManualService*> manual_services;
 
 	private slots:
-		void DiscoveryServiceHosts(QList<DiscoveryHost> hosts);
+		void DiscoveryServiceHosts(bool ipv6, QList<DiscoveryHost> hosts);
 		void UpdateManualServices();
 
 	public:

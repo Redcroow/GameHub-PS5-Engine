@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <discoverymanager.h>
+#include <unicastdiscovery.h>
 #include <exception.h>
 #include <settings.h>
 
@@ -38,16 +39,19 @@ static void DiscoveryServiceHostsCallback(ChiakiDiscoveryHost *hosts, size_t hos
 static void DiscoveryServiceHostsIpv6Callback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
 static void DiscoveryServiceHostsManualCallback(ChiakiDiscoveryHost *hosts, size_t hosts_count, void *user);
 
-DiscoveryManager::DiscoveryManager(QObject *parent) : QObject(parent)
+DiscoveryManager::DiscoveryManager(QObject *parent)
+	: QObject(parent), unicast(new UnicastDiscovery(this))
 {
 	chiaki_log_init(&log, CHIAKI_LOG_ALL & ~CHIAKI_LOG_VERBOSE, chiaki_log_cb_print, nullptr);
 
 	service_active = false;
 	service_active_ipv6 = false;
+	connect(unicast, &UnicastDiscovery::HostsUpdated, this, &DiscoveryManager::HostsUpdated);
 }
 
 DiscoveryManager::~DiscoveryManager()
 {
+	unicast->SetActive(false);
 	if(service_active)
 		chiaki_discovery_service_fini(&service);
 	if(service_active_ipv6)
@@ -242,9 +246,11 @@ void DiscoveryManager::SetActive(bool active)
 		}
 
 		UpdateManualServices();
+		unicast->SetActive(true);
 	}
 	else
 	{
+		unicast->SetActive(false);
 		if(service_active)
 		{
 			chiaki_discovery_service_fini(&service);
@@ -306,35 +312,31 @@ void DiscoveryManager::SendWakeup(const QString &host, const QByteArray &regist_
 
 const QList<DiscoveryHost> DiscoveryManager::GetHosts() const
 {
-    QList<DiscoveryHost> ret = hosts_ipv4;
+    QList<DiscoveryHost> ret;
     QSet<QString> discovered_hosts;
     QSet<QString> discovered_ids;
 
-    for(const auto &host : std::as_const(ret))
-    {
-        discovered_hosts.insert(host.host_addr);
-        if(!host.host_id.isEmpty())
-            discovered_ids.insert(host.host_id.toLower());
-    }
-
-    for(const auto &host : hosts_ipv6)
-    {
+    const auto append = [&](const DiscoveryHost &host) {
         const QString id = host.host_id.toLower();
-
         if((!id.isEmpty() && discovered_ids.contains(id))
             || discovered_hosts.contains(host.host_addr))
-            continue;
+            return;
 
         ret.append(host);
         discovered_hosts.insert(host.host_addr);
-
         if(!id.isEmpty())
             discovered_ids.insert(id);
-    }
+    };
 
-    for(auto s : std::as_const(manual_services))
-        if(s->discovered && !discovered_hosts.contains(s->discovery_host.host_addr))
-            ret.append(s->discovery_host);
+    for(const auto &host : hosts_ipv4)
+        append(host);
+    for(const auto &host : unicast->GetHosts())
+        append(host);
+    for(const auto &host : hosts_ipv6)
+        append(host);
+    for(auto service : std::as_const(manual_services))
+        if(service->discovered)
+            append(service->discovery_host);
 
     return ret;
 }
@@ -348,6 +350,13 @@ void DiscoveryManager::DiscoveryServiceHosts(bool ipv6, QList<DiscoveryHost> hos
         hosts_ipv6 = std::move(hosts);
     else
         hosts_ipv4 = std::move(hosts);
+
+    bool native_ps5_present = false;
+    for(const auto &host : hosts_ipv4)
+        native_ps5_present |= host.ps5;
+    for(const auto &host : hosts_ipv6)
+        native_ps5_present |= host.ps5;
+    unicast->SetNativePs5Present(native_ps5_present);
 
     emit HostsUpdated();
 }

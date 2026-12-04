@@ -19,11 +19,15 @@ if(WIN32)
 	add_definitions(-DWIN32_LEAN_AND_MEAN)
 endif()
 
+find_package(Qt6 REQUIRED COMPONENTS Network)
+
 set(SOURCE_FILES
 	include/exception.h
 	src/main.cpp
 	include/discoverymanager.h
 	src/discoverymanager.cpp
+	include/unicastdiscovery.h
+	src/unicastdiscovery.cpp
 	include/streamsession.h
 	src/streamsession.cpp
 	include/sessionlog.h
@@ -173,7 +177,7 @@ if(CHIAKI_ENABLE_CLI)
 	target_link_libraries(chiaki chiaki-cli-lib)
 endif()
 
-target_link_libraries(chiaki Qt::Core Qt::Gui Qt::GuiPrivate Qt::Concurrent Qt::Svg Qt::Qml Qt::Quick Qt::Widgets)
+target_link_libraries(chiaki Qt::Core Qt::Gui Qt::GuiPrivate Qt::Concurrent Qt::Svg Qt::Qml Qt::Quick Qt::Widgets Qt::Network)
 if (${Qt6DBus_FOUND} AND NOT WIN32)
 	target_link_libraries(chiaki Qt::DBus)
 if (NOT APPLE)
@@ -232,7 +236,6 @@ install(FILES io.github.streetpea.Chiaki4deck.appdata.xml DESTINATION share/meta
 
 # GameHub-specific security regression tests.
 if(CHIAKI_ENABLE_TESTS)
-    find_package(Qt6 REQUIRED COMPONENTS Network)
 
     add_executable(gamehub-dpapi-isolation-test
         tests/dpapi_isolation_test.cpp
@@ -250,10 +253,26 @@ if(CHIAKI_ENABLE_TESTS)
         PRIVATE gamehub-secure-storage
     )
 
+    add_executable(gamehub-unicast-discovery-test
+        tests/unicast_discovery_test.cpp
+        include/unicastdiscovery.h
+        src/unicastdiscovery.cpp
+    )
+
+    target_include_directories(gamehub-unicast-discovery-test PRIVATE include)
+    target_link_libraries(gamehub-unicast-discovery-test
+        PRIVATE Qt::Core Qt::Network chiaki-lib
+    )
+    if(WIN32)
+        target_link_libraries(gamehub-unicast-discovery-test PRIVATE ws2_32)
+    endif()
+
     add_executable(gamehub-discovery-merge-test
         tests/discovery_merge_test.cpp
         include/discoverymanager.h
         src/discoverymanager.cpp
+        include/unicastdiscovery.h
+        src/unicastdiscovery.cpp
         include/settings.h
         src/settings.cpp
         include/host.h
@@ -269,6 +288,7 @@ if(CHIAKI_ENABLE_TESTS)
         gamehub-secure-storage
         Qt::Core
         Qt::Gui
+        Qt::Network
         chiaki-lib
         SDL2::SDL2
         PkgConfig::LIBPLACEBO

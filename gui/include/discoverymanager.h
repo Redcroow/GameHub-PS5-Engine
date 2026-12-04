@@ -37,6 +37,7 @@ struct ManualService
 };
 
 class Settings;
+class UnicastDiscovery;
 
 class DiscoveryManager : public QObject
 {
@@ -54,6 +55,7 @@ class DiscoveryManager : public QObject
 		bool service_active_ipv6;
 		QList<DiscoveryHost> hosts_ipv4;
 		QList<DiscoveryHost> hosts_ipv6;
+		UnicastDiscovery *unicast;
 		Settings *settings = {};
 		QHash<QString, ManualService*> manual_services;
 

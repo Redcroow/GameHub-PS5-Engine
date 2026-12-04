@@ -722,6 +722,10 @@ class Settings : public QObject
 
 		QList<RegisteredHost> GetRegisteredHosts() const			{ return registered_hosts.values(); }
 		bool AddRegisteredHost(const RegisteredHost &host);
+                static bool TryBeginPsnOperation(QObject *owner);
+                static bool IsPsnOperationOwner(const QObject *owner);
+                static bool HasActivePsnOperation();
+                static void EndPsnOperation(const QObject *owner);
 		bool RemoveRegisteredHost(const HostMAC &mac);
 		bool GetRegisteredHostRegistered(const HostMAC &mac) const	{ return registered_hosts.contains(mac); }
 		RegisteredHost GetRegisteredHost(const HostMAC &mac) const	{ return registered_hosts[mac]; }

@@ -214,6 +214,60 @@ int main(int argc, char **argv)
             "Profile deletion removes only its own credentials");
     }
 
+    // Check the actual request entry points without contacting PSN.
+    {
+        QObject owner;
+        QObject other;
+        if(!Check(Settings::TryBeginPsnOperation(&owner),
+                  "First PSN operation acquired"))
+            return 1;
+        if(!Check(!Settings::TryBeginPsnOperation(&other),
+                  "Concurrent PSN operation refused"))
+            return 1;
+        Settings::EndPsnOperation(&other);
+        if(!Check(Settings::IsPsnOperationOwner(&owner),
+                  "Non-owner cannot release PSN operation"))
+            return 1;
+
+        const auto before = settings.GetPsnCredentials();
+        PSNToken refresh(&settings);
+        PSNAccountID login(&settings);
+        int errors = 0;
+        int finished = 0;
+        QObject::connect(&refresh, &PSNToken::PSNTokenError,
+                         [&](const QString &) { ++errors; });
+        QObject::connect(&login, &PSNAccountID::AccountIDError,
+                         [&](const QString &) { ++errors; });
+        QObject::connect(&refresh, &PSNToken::Finished,
+                         [&]() { ++finished; });
+        QObject::connect(&login, &PSNAccountID::Finished,
+                         [&]() { ++finished; });
+        refresh.RefreshPsnToken(before.refreshToken);
+        login.GetPsnAccountId("unused-test-code");
+        ok &= Check(errors == 2 && finished == 2 &&
+                    refresh.children().isEmpty() && login.children().isEmpty() &&
+                    SameCredentials(settings.GetPsnCredentials(), before),
+                    "Overlapping login and refresh rejected before network requests");
+        const auto profile = settings.GetCurrentProfile();
+        settings.SetCurrentProfile("blocked-profile");
+        ok &= Check(settings.GetCurrentProfile() == profile,
+                    "Profile change refused during PSN operation");
+        ok &= Check(Settings::IsPsnOperationOwner(&owner),
+                    "Rejected requests did not release owner lock");
+        Settings::EndPsnOperation(&owner);
+        ok &= Check(!Settings::HasActivePsnOperation() &&
+                    Settings::TryBeginPsnOperation(&other),
+                    "Next operation allowed after release");
+        Settings::EndPsnOperation(&other);
+    }
+    {
+        QObject temporary;
+        ok &= Check(Settings::TryBeginPsnOperation(&temporary),
+                    "Temporary operation acquired");
+    }
+    ok &= Check(!Settings::HasActivePsnOperation(),
+                "Destroyed owner releases PSN operation");
+
     // Simulate token refresh responses without network access.
 
     {

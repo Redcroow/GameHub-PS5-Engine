@@ -1,3 +1,4 @@
+#include <QLockFile>
 
 // Use the native entry point instead of SDL's WinMain wrapper.
 #ifdef CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
@@ -207,6 +208,15 @@ int real_main(int argc, char *argv[])
 	QtWebEngineQuick::initialize();
 #endif
 	QApplication app(argc, argv);
+
+        QLockFile engine_data_lock(
+                QDir(engine_data_dir).filePath("engine.lock"));
+        engine_data_lock.setStaleLockTime(0);
+        if(!engine_data_lock.tryLock(0))
+        {
+                fprintf(stderr, "GameHub engine data directory is locked or unavailable.\n");
+                return 2;
+        }
 
 #ifdef Q_OS_MACOS
 	QGuiApplication::setWindowIcon(QIcon(":/icons/chiaking_macos.svg"));

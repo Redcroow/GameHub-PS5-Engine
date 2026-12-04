@@ -1,3 +1,4 @@
+#include <qmlbackend.h>
 #include "qmlsettings.h"
 #include "sessionlog.h"
 
@@ -924,6 +925,14 @@ QString QmlSettings::currentProfile() const
 
 void QmlSettings::setCurrentProfile(const QString &profile)
 {
+    auto *backend = qobject_cast<QmlBackend *>(parent());
+    if(backend && !backend->canChangeProfile())
+    {
+        emit backend->error(tr("Engine busy"),
+                            tr("Wait for authentication, registration or the session to finish."));
+        emit currentProfileChanged();
+        return;
+    }
     settings->SetCurrentProfile(profile);
     emit currentProfileChanged();
 }
@@ -1743,6 +1752,13 @@ QStringList QmlSettings::profiles() const
 
 void QmlSettings::deleteProfile(QString profile)
 {
+    auto *backend = qobject_cast<QmlBackend *>(parent());
+    if(backend && !backend->canChangeProfile())
+    {
+        emit backend->error(tr("Engine busy"),
+                            tr("Wait for authentication, registration or the session to finish."));
+        return;
+    }
     if(!profile.isEmpty())
         settings->DeleteProfile(std::move(profile));
 }

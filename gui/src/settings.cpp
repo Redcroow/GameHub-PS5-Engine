@@ -1,3 +1,4 @@
+#include <QPointer>
 #include <securestorage.h>
 #include <QCryptographicHash>
 #include <QFileInfo>
@@ -1007,8 +1008,42 @@ QString Settings::GetCurrentProfile() const
 	return default_settings.value("settings/current_profile").toString();
 }
 
+namespace {
+// Used only on the GUI thread, including authentication signal handlers.
+QPointer<QObject> active_psn_operation;
+}
+
+bool Settings::TryBeginPsnOperation(QObject *owner)
+{
+    if(!owner || !active_psn_operation.isNull())
+        return false;
+    active_psn_operation = owner;
+    return true;
+}
+
+bool Settings::IsPsnOperationOwner(const QObject *owner)
+{
+    return owner && active_psn_operation.data() == owner;
+}
+
+bool Settings::HasActivePsnOperation()
+{
+    return !active_psn_operation.isNull();
+}
+
+void Settings::EndPsnOperation(const QObject *owner)
+{
+    if(IsPsnOperationOwner(owner))
+        active_psn_operation.clear();
+}
+
 void Settings::SetCurrentProfile(QString profile)
 {
+        if(HasActivePsnOperation())
+        {
+                qWarning("Profile change refused during PSN authentication.");
+                return;
+        }
 	if(!profile.isEmpty() && !profiles.contains(profile))
 	{
 		profiles.append(profile);
@@ -2174,6 +2209,11 @@ void Settings::SaveProfiles()
 
 void Settings::DeleteProfile(QString profile)
 {
+        if(HasActivePsnOperation())
+        {
+                qWarning("Profile deletion refused during PSN authentication.");
+                return;
+        }
 	QSettings delete_profile(QSettings::IniFormat, QSettings::UserScope, QCoreApplication::organizationName(), QStringLiteral("%1-%2").arg(QCoreApplication::applicationName(), profile));
 	delete_profile.setFallbacksEnabled(false);
 

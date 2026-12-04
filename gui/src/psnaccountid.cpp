@@ -9,12 +9,26 @@ PSNAccountID::PSNAccountID(Settings *settings, QObject *parent)
     , settings(settings)
 {
     bound_to_settings = settings != nullptr;
+    connect(this, &PSNAccountID::Finished, this, [this]() {
+        Settings::EndPsnOperation(this);
+    });
     if(settings)
         request_revision = settings->GetPsnCredentialsRevision();
     basicAuthHeader = JsonRequester::generateBasicAuthHeader(PSNAuth::CLIENT_ID, PSNAuth::CLIENT_SECRET);
 }
 
 void PSNAccountID::GetPsnAccountId(QString redirectCode) {
+    // Do not finish the original request on a repeated call to this object.
+    if(Settings::IsPsnOperationOwner(this))
+        return;
+
+    if(!Settings::TryBeginPsnOperation(this))
+    {
+        emit AccountIDError(QStringLiteral("Another PSN operation is already in progress."));
+        emit Finished();
+        return;
+    }
+
     if(!settings)
     {
         emit Finished();

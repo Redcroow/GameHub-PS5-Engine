@@ -590,8 +590,21 @@ QList<QmlController*> QmlBackend::qmlControllers() const
     return controllers.values();
 }
 
+bool QmlBackend::canChangeProfile() const
+{
+    return !Settings::HasActivePsnOperation() &&
+           !session && !resume_session &&
+           !updating_psn_hosts && !psn_hosts_future.isRunning() &&
+           !findChild<QmlRegist *>();
+}
+
 void QmlBackend::profileChanged()
 {
+    psn_reconnect_timer->stop();
+    psn_auto_connect_timer->stop();
+    psn_hosts.clear();
+    psn_nickname_hosts.clear();
+    regist_dialog_server = {};
     QString profile = settings->GetCurrentProfile();
     Settings *settings_copy = new Settings(profile);
     if(settings_allocd)
@@ -1178,7 +1191,18 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 
     connect(session, &StreamSession::NicknameReceived, this, &QmlBackend::checkNickname);
 
-    connect(session, &StreamSession::AutoRegistSucceeded, this, &QmlBackend::finishAutoRegister);
+    const QPointer<Settings> auto_registration_settings(settings);
+    const QPointer<StreamSession> auto_registration_session(session);
+    connect(session, &StreamSession::AutoRegistSucceeded, this,
+        [this, auto_registration_settings, auto_registration_session]
+        (const ChiakiRegisteredHost &host) {
+            if(auto_registration_settings.isNull() ||
+               auto_registration_settings.data() != settings ||
+               auto_registration_session.isNull() ||
+               auto_registration_session.data() != session)
+                return;
+            finishAutoRegister(host);
+        });
 
     connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections]() {
         if (session != session_for_connections)
@@ -1347,6 +1371,11 @@ QVariantList QmlBackend::hiddenHosts() const
 
 bool QmlBackend::registerHost(const QString &host, const QString &psn_id, const QString &pin, const QString &cpin, bool broadcast, int target, const QJSValue &callback)
 {
+    if(!canChangeProfile())
+    {
+        emit error(tr("Engine busy"), tr("Wait for the current operation to finish."));
+        return false;
+    }
     ChiakiRegistInfo info = {};
     QByteArray hostb = host.toUtf8();
     info.host = hostb.constData();
@@ -1383,9 +1412,10 @@ bool QmlBackend::registerHost(const QString &host, const QString &psn_id, const 
         regist_dialog_server = {};
     });
     const QPointer<Settings> registration_settings(settings);
+    const auto registration_server = regist_dialog_server;
 
     connect(regist, &QmlRegist::success, this,
-        [this, host, callback, registration_settings]
+        [this, host, callback, registration_settings, registration_server]
         (const RegisteredHost &rhost) {
 
         QJSValue cb = callback;
@@ -1411,9 +1441,9 @@ bool QmlBackend::registerHost(const QString &host, const QString &psn_id, const 
             regist_dialog_server = {};
             return;
         }
-        if(regist_dialog_server.discovered == false)
+        if(registration_server.discovered == false)
         {
-            ManualHost manual_host = regist_dialog_server.manual_host;
+            ManualHost manual_host = registration_server.manual_host;
             if(manual_host.GetHost().isEmpty())
                 manual_host.SetHost(host);
             manual_host.Register(rhost);
@@ -1428,6 +1458,11 @@ bool QmlBackend::registerHost(const QString &host, const QString &psn_id, const 
 
 void QmlBackend::autoRegister()
 {
+    if(!canChangeProfile())
+    {
+        emit error(tr("Engine busy"), tr("Wait for the current operation to finish."));
+        return;
+    }
     const auto &server = regist_dialog_server;
     resume_session = false;
     StreamSessionConnectInfo info(

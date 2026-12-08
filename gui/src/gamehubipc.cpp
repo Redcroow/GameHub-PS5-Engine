@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include <gamehubipc.h>
+#include <discoverymanager.h>
+#include <settings.h>
 #include <cstdio>
 
 #include <QCoreApplication>
+#include <QHostAddress>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QMap>
+#include <QRegularExpression>
 #include <QJsonObject>
 #include <QThread>
 #include <QTimer>
 #include <atomic>
+#include <condition_variable>
+#include <optional>
 #include <memory>
+#include <mutex>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -74,11 +84,208 @@ bool IpcBootstrap::Prepare() noexcept
 namespace
 {
 constexpr qsizetype MaxMessageBytes = 4096;
+constexpr qsizetype MaxResponseBytes = 64 * 1024; // excludes LF
+
+// One pending request and one latest snapshot. No pipe I/O under this lock.
+class TransportMailbox final
+{
+public:
+    enum class Work { Stop, End, Request, Snapshot };
+
+    void Publish(QJsonObject value)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(snapshot != value)
+        {
+            snapshot = std::move(value);
+            changed.notify_all();
+        }
+    }
+
+    QJsonObject Get() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return snapshot;
+    }
+
+    bool Push(QByteArray line)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [this] { return stopped || !request.has_value(); });
+        if(stopped)
+            return false;
+        request = std::move(line);
+        changed.notify_all();
+        return true;
+    }
+
+    void FinishInput(int code)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        input_done = true;
+        input_code = code;
+        changed.notify_all();
+    }
+
+    void Stop()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        stopped = true;
+        changed.notify_all();
+    }
+
+    Work Next(bool subscribed, const QJsonObject &last, bool prefer_request,
+              QByteArray &line, QJsonObject &value, int &code)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] {
+            return stopped || input_done || request.has_value() ||
+                   (subscribed && snapshot != last);
+        });
+        if(stopped)
+            return Work::Stop;
+        if(input_done && !request)
+        {
+            code = input_code;
+            return Work::End;
+        }
+        // Alternate between pending requests and state updates if both exist.
+        if(subscribed && snapshot != last && (!request || !prefer_request))
+        {
+            value = snapshot;
+            return Work::Snapshot;
+        }
+        line = std::move(*request);
+        request.reset();
+        changed.notify_all();
+        return Work::Request;
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    QJsonObject snapshot;
+    std::optional<QByteArray> request;
+    bool stopped = false;
+    bool input_done = false;
+    int input_code = 0;
+};
+
+// Discovery and Settings live on the Qt application thread. The IPC worker
+// can only request activation and copy an immutable, public-data snapshot.
+class DiscoverySnapshot final
+{
+public:
+    DiscoverySnapshot(Settings &settings, TransportMailbox &mailbox)
+        : settings(settings), mailbox(mailbox)
+    {
+        discovery.SetSettings(&settings);
+        QObject::connect(&discovery, &DiscoveryManager::HostsUpdated,
+                         &discovery, [this] { Refresh(); });
+        QObject::connect(&settings, &Settings::RegisteredHostsUpdated,
+                         &discovery, [this] { Refresh(); });
+        Refresh();
+    }
+
+    bool RequestStart()
+    {
+        // At most one activation callback, including when requests are flooded.
+        if(start_requested.exchange(true))
+            return true;
+        if(QMetaObject::invokeMethod(&discovery, [this] {
+            discovery.SetActive(true);
+            state = discovery.GetActive() ? QStringLiteral("running")
+                                          : QStringLiteral("unavailable");
+            Refresh();
+            if(!discovery.GetActive())
+                start_requested.store(false);
+        }, Qt::QueuedConnection))
+            return true;
+        start_requested.store(false);
+        return false;
+    }
+
+    QJsonObject Get() const
+    {
+        return mailbox.Get();
+    }
+
+private:
+    static bool ValidId(const QString &id)
+    {
+        static const QRegularExpression pattern(QStringLiteral("\\A[0-9a-f]{12}\\z"));
+        return pattern.match(id).hasMatch() && id != QStringLiteral("000000000000");
+    }
+
+    static QString PublicName(const QString &name)
+    {
+        const QString bounded = name.left(128).trimmed();
+        return bounded.isEmpty() ? QStringLiteral("PS5") : bounded;
+    }
+
+    void Refresh()
+    {
+        QMap<QString, QJsonObject> consoles;
+        // Explicit projection: never use RegisteredHost::ToJson(), which
+        // contains pairing keys and the console PIN.
+        for(const auto &host : settings.GetRegisteredHosts())
+        {
+            if(!chiaki_target_is_ps5(host.GetTarget()))
+                continue;
+            const QString id = host.GetServerMAC().ToString();
+            if(!ValidId(id))
+                continue;
+            consoles.insert(id, QJsonObject{
+                {"id", id}, {"name", PublicName(host.GetServerNickname())},
+                {"type", "ps5"}, {"address", QJsonValue(QJsonValue::Null)},
+                {"powerState", "unknown"}, {"reachable", false}, {"registered", true}
+            });
+        }
+        for(const auto &host : discovery.GetHosts())
+        {
+            if(!host.ps5)
+                continue;
+            const QString id = host.host_id.toLower();
+            if(!ValidId(id) || host.host_addr.size() > 128)
+                continue;
+            const QHostAddress address(host.host_addr);
+            if(address.isNull())
+                continue;
+            const bool registered = settings.GetRegisteredHostRegistered(host.GetHostMAC())
+                && consoles.contains(id);
+            QString power = QStringLiteral("unknown");
+            if(host.state == CHIAKI_DISCOVERY_HOST_STATE_READY)
+                power = QStringLiteral("ready");
+            else if(host.state == CHIAKI_DISCOVERY_HOST_STATE_STANDBY)
+                power = QStringLiteral("standby");
+            const QString name = host.host_name.trimmed().isEmpty() && registered
+                ? consoles.value(id).value("name").toString() : PublicName(host.host_name);
+            consoles.insert(id, QJsonObject{
+                {"id", id}, {"name", name}, {"type", "ps5"},
+                {"address", address.toString()}, {"powerState", power},
+                {"reachable", true}, {"registered", registered}
+            });
+        }
+        QJsonArray rows;
+        for(const auto &row : std::as_const(consoles))
+            rows.append(row);
+        mailbox.Publish({{"discoveryState", state}, {"consoles", rows}});
+    }
+
+    Settings &settings;
+    TransportMailbox &mailbox;
+    // Destroy the manager before the captured state (reverse order).
+    QString state = QStringLiteral("not_started");
+    std::atomic<bool> start_requested{false};
+    DiscoveryManager discovery;
+};
 
 // Only the transport worker writes protocol messages. Never log their contents.
 bool WriteMessage(HANDLE output, const QJsonObject &message)
 {
     QByteArray bytes = QJsonDocument(message).toJson(QJsonDocument::Compact);
+    if(bytes.size() > MaxResponseBytes)
+        return false;
     bytes.append('\n');
     qsizetype offset = 0;
     while(offset < bytes.size())
@@ -99,8 +306,10 @@ QJsonObject ErrorResponse(const QJsonValue &id, const QString &code)
             {"error", QJsonObject{{"code", code}}}};
 }
 
-// Transport-only commands; no access to settings, credentials or QML objects.
-QJsonObject HandleRequest(const QByteArray &line, bool &shutdown)
+// Only the public snapshot and activation request cross the thread boundary.
+QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
+                          DiscoverySnapshot &discovery, bool &subscribed,
+                          QJsonObject &last)
 {
     QJsonParseError parse_error;
     const auto document = QJsonDocument::fromJson(line, &parse_error);
@@ -119,6 +328,33 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown)
         return ErrorResponse(response_id, "invalid_request");
 
     const auto name = command.toString();
+    if(name == "discovery.start")
+    {
+        if(!discovery.RequestStart())
+            return ErrorResponse(response_id, "discovery_start_failed");
+        return {{"type", "response"}, {"id", id}, {"ok", true}, {"result", "accepted"}};
+    }
+    if(name == "consoles.unsubscribe")
+    {
+        subscribed = false;
+        last = QJsonObject{};
+        return {{"type", "response"}, {"id", id}, {"ok", true}, {"result", "unsubscribed"}};
+    }
+    if(name == "consoles.list" || name == "consoles.subscribe")
+    {
+        const QJsonObject response{{"type", "response"}, {"id", id}, {"ok", true},
+                                   {"result", discovery.Get()}};
+        if(QJsonDocument(response).toJson(QJsonDocument::Compact).size() > MaxResponseBytes)
+            return ErrorResponse(response_id, "response_too_large");
+        if(name == "consoles.subscribe")
+        {
+            // Baseline is delivered in the response. A concurrent change is
+            // delivered after that response, never lost between the two.
+            last = response.value("result").toObject();
+            subscribed = true;
+        }
+        return response;
+    }
     if(name != "ping" && name != "engine.shutdown")
         return ErrorResponse(response_id, "unknown_command");
 
@@ -127,13 +363,10 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown)
             {"result", shutdown ? QJsonValue("shutting_down") : QJsonValue("pong")}};
 }
 
-int Serve(HANDLE input, HANDLE output, const std::atomic<bool> &stopping)
+// Reader never writes. A full request slot applies backpressure to stdin.
+int ReadRequests(HANDLE input, const std::atomic<bool> &stopping,
+                 TransportMailbox &mailbox)
 {
-    if(stopping.load())
-        return 0;
-    if(!WriteMessage(output, {{"type", "ready"}, {"version", 1}}))
-        return 1;
-
     QByteArray pending;
     pending.reserve(MaxMessageBytes);
     char buffer[1024];
@@ -163,21 +396,64 @@ int Serve(HANDLE input, HANDLE output, const std::atomic<bool> &stopping)
                 pending.append(buffer[i]);
                 continue;
             }
-            bool shutdown = false;
-            const auto response = HandleRequest(pending, shutdown);
-            pending.clear();
-            if(!WriteMessage(output, response))
-                return stopping.load() ? 0 : 1;
-            if(shutdown)
+            if(!mailbox.Push(std::move(pending)))
                 return 0;
+            pending.clear();
         }
     }
     return 0;
 }
+
+// The sole writer owns the subscription and all protocol output ordering.
+int Serve(HANDLE output, const std::atomic<bool> &stopping,
+          DiscoverySnapshot &discovery, TransportMailbox &mailbox)
+{
+    if(stopping.load())
+        return 0;
+    if(!WriteMessage(output, {{"type", "ready"}, {"version", 1}}))
+        return 1;
+
+    bool subscribed = false;
+    bool prefer_request = true;
+    QJsonObject last;
+    while(!stopping.load())
+    {
+        QByteArray line;
+        QJsonObject value;
+        int code = 0;
+        switch(mailbox.Next(subscribed, last, prefer_request, line, value, code))
+        {
+            case TransportMailbox::Work::Stop:
+                return 0;
+            case TransportMailbox::Work::End:
+                return code;
+            case TransportMailbox::Work::Request:
+            {
+                bool shutdown = false;
+                const auto response = HandleRequest(line, shutdown, discovery, subscribed, last);
+                if(!WriteMessage(output, response))
+                    return stopping.load() ? 0 : 1;
+                if(shutdown)
+                    return 0;
+                prefer_request = false;
+                break;
+            }
+            case TransportMailbox::Work::Snapshot:
+                if(!WriteMessage(output, {{"type", "event"}, {"event", "consoles.changed"},
+                                          {"data", value}}))
+                    return stopping.load() ? 0 : 1;
+                last = std::move(value);
+                prefer_request = true;
+                break;
+        }
+    }
+    return 0;
+}
+
 }
 #endif
 
-int IpcBootstrap::Run(QCoreApplication &app) const
+int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
 {
 #ifdef _WIN32
     if(!output)
@@ -189,47 +465,70 @@ int IpcBootstrap::Run(QCoreApplication &app) const
         return 1;
 
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    TransportMailbox mailbox;
+    DiscoverySnapshot discovery(settings, mailbox);
     std::atomic<bool> stopping{false};
     std::atomic<int> exit_code{1};
-    std::atomic<HANDLE> worker_handle{nullptr};
+    std::atomic<HANDLE> reader_handle{nullptr};
+    std::atomic<HANDLE> writer_handle{nullptr};
 
-    std::unique_ptr<QThread> worker(QThread::create([&]() {
+    std::unique_ptr<QThread> reader(QThread::create([&]() {
+        HANDLE handle = nullptr;
+        if(!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                            GetCurrentProcess(), &handle, THREAD_TERMINATE, FALSE, 0))
+        {
+            mailbox.FinishInput(2);
+            return;
+        }
+        reader_handle.store(handle);
+        int code = 2;
+        try { code = ReadRequests(input, stopping, mailbox); }
+        catch(...) { /* Fail closed without logging payloads. */ }
+        mailbox.FinishInput(code);
+    }));
+    std::unique_ptr<QThread> writer(QThread::create([&]() {
         HANDLE handle = nullptr;
         if(!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
                             GetCurrentProcess(), &handle, THREAD_TERMINATE, FALSE, 0))
             return;
-        worker_handle.store(handle);
-        try
-        {
-            exit_code.store(Serve(input, output, stopping));
-        }
-        catch(...)
-        {
-            // Fail closed; do not expose exception details or protocol payloads.
-            exit_code.store(1);
-        }
+        writer_handle.store(handle);
+        try { exit_code.store(Serve(output, stopping, discovery, mailbox)); }
+        catch(...) { exit_code.store(1); }
     }));
-    QObject::connect(worker.get(), &QThread::finished, &app, [&]() {
+    QObject::connect(writer.get(), &QThread::finished, &app, [&]() {
         app.exit(exit_code.load());
     }, Qt::QueuedConnection);
 
-    // Start the transport only once the main Qt event loop is active.
-    QTimer::singleShot(0, worker.get(), [thread = worker.get()] { thread->start(); });
+    QTimer::singleShot(0, writer.get(), [&]() {
+        reader->start();
+        writer->start();
+    });
     const int result = app.exec();
 
-    // If Qt exits independently, unblock pending synchronous pipe I/O before joining.
-    // Repeat cancellation to cover the race between the stop flag and entering ReadFile/WriteFile.
+    // Wake mailbox waiters and cancel both synchronous pipe operations.
     stopping.store(true);
-    while(!worker->wait(50))
+    mailbox.Stop();
+    for(;;)
     {
-        if(const HANDLE handle = worker_handle.load())
-            CancelSynchronousIo(handle);
+        const bool reader_done = reader->wait(50);
+        const bool writer_done = writer->wait(50);
+        if(reader_done && writer_done)
+            break;
+        if(!reader_done)
+            if(const HANDLE handle = reader_handle.load())
+                CancelSynchronousIo(handle);
+        if(!writer_done)
+            if(const HANDLE handle = writer_handle.load())
+                CancelSynchronousIo(handle);
     }
-    if(const HANDLE handle = worker_handle.load())
+    if(const HANDLE handle = reader_handle.load())
+        CloseHandle(handle);
+    if(const HANDLE handle = writer_handle.load())
         CloseHandle(handle);
     return result;
 #else
     (void)app;
+    (void)settings;
     return 1;
 #endif
 }

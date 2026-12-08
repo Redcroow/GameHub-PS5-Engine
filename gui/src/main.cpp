@@ -314,7 +314,7 @@ int real_main(int argc, char *argv[])
     if(gamehub_ipc_mode)
     {
         app.setQuitOnLastWindowClosed(false);
-        return ipc.Run(app);
+        return ipc.Run(app, use_alt_settings ? alt_settings : settings);
     }
 
 	if(args.length() == 0)

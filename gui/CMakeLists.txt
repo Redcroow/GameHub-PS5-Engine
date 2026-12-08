@@ -324,6 +324,26 @@ if(CHIAKI_ENABLE_TESTS)
         PkgConfig::LIBPLACEBO
     )
 
+    # Manual IPC integration fixture; never built by default or installed.
+    if(WIN32)
+        add_executable(gamehub-ipc-registration-fixture EXCLUDE_FROM_ALL
+            tests/ipc_registration_fixture.cpp
+            include/settings.h
+            src/settings.cpp
+            include/host.h
+            src/host.cpp
+        )
+        target_include_directories(gamehub-ipc-registration-fixture PRIVATE include)
+        target_link_libraries(gamehub-ipc-registration-fixture PRIVATE
+            gamehub-secure-storage
+            Qt::Core
+            Qt::Gui
+            chiaki-lib
+            SDL2::SDL2
+            PkgConfig::LIBPLACEBO
+        )
+    endif()
+
     if(WIN32 AND NOT CHIAKI_USE_SYSTEM_CURL AND NOT CHIAKI_LIB_ENABLE_MBEDTLS)
         add_executable(gamehub-schannel-tls-test tests/schannel_tls_test.c)
         target_link_libraries(gamehub-schannel-tls-test PRIVATE chiaki-lib)

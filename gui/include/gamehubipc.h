@@ -2,6 +2,7 @@
 #pragma once
 
 class QCoreApplication;
+class Settings;
 
 namespace GameHub
 {
@@ -15,7 +16,7 @@ public:
     IpcBootstrap &operator=(const IpcBootstrap &) = delete;
 
     bool Prepare() noexcept;
-    int Run(QCoreApplication &app) const;
+    int Run(QCoreApplication &app, Settings &settings) const;
 
 private:
     void *output = nullptr;

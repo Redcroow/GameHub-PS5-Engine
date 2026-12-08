@@ -17,6 +17,7 @@ int main(int argc, char *argv[]) { return real_main(argc, argv); }
 #include <QDir>
 #include <QSettings>
 #include <logsanitizer.h>
+#include <gamehubipc.h>
 #include <qtlogadapter.h>
 #include <ffmpeglogadapter.h>
 #include <sdllogadapter.h>
@@ -73,6 +74,16 @@ int RunMain(QGuiApplication &app, Settings *settings, bool exit_app_on_stream_ex
 
 int real_main(int argc, char *argv[])
 {
+    const bool gamehub_ipc_mode =
+        argc == 2 && strcmp(argv[1], "--gamehub-ipc") == 0;
+    GameHub::IpcBootstrap ipc;
+    // Reserve the protocol pipe before any of the engine's log adapters run.
+    if(gamehub_ipc_mode && !ipc.Prepare())
+    {
+        fputs("GameHub IPC transport initialization failed.\n", stderr);
+        return 1;
+    }
+
     if(!GameHub::InstallNativeLogFilter())
     {
         fprintf(
@@ -227,6 +238,8 @@ int real_main(int argc, char *argv[])
 	QCommandLineParser parser;
 	parser.setOptionsAfterPositionalArgumentsMode(QCommandLineParser::ParseAsPositionalArguments);
 	parser.addHelpOption();
+    QCommandLineOption gamehub_ipc_option("gamehub-ipc", "Run the GameHub IPC bootstrap probe (Windows, no other arguments).");
+    parser.addOption(gamehub_ipc_option);
 	
 	QStringList cmds;
 	cmds.append("stream");
@@ -271,6 +284,11 @@ int real_main(int argc, char *argv[])
 	parser.addOption(opengl_option);
 
 	parser.process(app);
+    if(parser.isSet(gamehub_ipc_option) && !gamehub_ipc_mode)
+    {
+        fputs("GameHub IPC mode cannot be combined with other arguments.\n", stderr);
+        return 1;
+    }
 	QStringList args = parser.positionalArguments();
 
 	Settings settings(parser.isSet(profile_option) ? parser.value(profile_option) : QString());
@@ -291,6 +309,10 @@ int real_main(int argc, char *argv[])
 		active_settings->SetVulkanStartupPending(false);
 		active_settings->Sync();
 	}
+
+    // Temporary bootstrap-only mode: no QML window, discovery or session yet.
+    if(gamehub_ipc_mode)
+        return ipc.ReportBootstrap() ? 0 : 1;
 
 	if(args.length() == 0)
 		return RunMain(app, use_alt_settings ? &alt_settings : &settings, exit_app_on_stream_exit);

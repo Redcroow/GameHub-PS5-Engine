@@ -24,6 +24,8 @@ find_package(Qt6 REQUIRED COMPONENTS Network)
 set(SOURCE_FILES
 	include/exception.h
 	src/main.cpp
+	include/gamehubipc.h
+	src/gamehubipc.cpp
 	include/discoverymanager.h
 	src/discoverymanager.cpp
 	include/unicastdiscovery.h

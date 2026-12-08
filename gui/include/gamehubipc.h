@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 
+class QCoreApplication;
+
 namespace GameHub
 {
-// First integration step: reserve stdout for IPC before engine initialization.
+// Reserve stdout for IPC before engine initialization.
 class IpcBootstrap final
 {
 public:
@@ -13,7 +15,7 @@ public:
     IpcBootstrap &operator=(const IpcBootstrap &) = delete;
 
     bool Prepare() noexcept;
-    bool ReportBootstrap() const noexcept;
+    int Run(QCoreApplication &app) const;
 
 private:
     void *output = nullptr;

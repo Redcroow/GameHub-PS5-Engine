@@ -238,7 +238,7 @@ int real_main(int argc, char *argv[])
 	QCommandLineParser parser;
 	parser.setOptionsAfterPositionalArgumentsMode(QCommandLineParser::ParseAsPositionalArguments);
 	parser.addHelpOption();
-    QCommandLineOption gamehub_ipc_option("gamehub-ipc", "Run the GameHub IPC bootstrap probe (Windows, no other arguments).");
+    QCommandLineOption gamehub_ipc_option("gamehub-ipc", "Run the GameHub IPC command server (Windows, no other arguments).");
     parser.addOption(gamehub_ipc_option);
 	
 	QStringList cmds;
@@ -310,9 +310,12 @@ int real_main(int argc, char *argv[])
 		active_settings->Sync();
 	}
 
-    // Temporary bootstrap-only mode: no QML window, discovery or session yet.
+    // Keep the Qt event loop running without creating the legacy QML window.
     if(gamehub_ipc_mode)
-        return ipc.ReportBootstrap() ? 0 : 1;
+    {
+        app.setQuitOnLastWindowClosed(false);
+        return ipc.Run(app);
+    }
 
 	if(args.length() == 0)
 		return RunMain(app, use_alt_settings ? &alt_settings : &settings, exit_app_on_stream_exit);

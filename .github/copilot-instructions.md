@@ -1,4 +1,4 @@
-# Copilot Instructions for chiaki-ng
+# Copilot Instructions for GameHub PS5 Engine
 
 ## Big picture
 - `lib/` is the core Remote Play protocol implementation in C (session, discovery, stream/control, crypto, FEC, audio/video decode hooks). Most feature work should start here.
@@ -20,7 +20,6 @@
   - run `build/test/chiaki-unit` (this is how project scripts run tests).
 - Packaging/build automation references:
   - AppImage path: `scripts/build-appimage.sh` (runs `build_appimage/test/chiaki-unit`).
-  - CI matrix examples: `.github/workflows/build-pr.yaml`, `.github/workflows/build-release.yaml`.
 
 ## Project-specific conventions
 - Preserve init/fini lifecycle pairing in C code (`*_init` / `*_fini`) and propagate `ChiakiErrorCode` rather than introducing exceptions in `lib/`.
@@ -41,3 +40,26 @@
 - Prefer editing first-party code under `lib/`, `gui/`, `cli/`, `test/`, `cmake/`, `scripts/`.
 - Avoid broad edits in vendored trees unless explicitly required: `third-party/`, `ffmpeg/`, `SDL2-*`, `sdl2-compat-*`, `switch/borealis/`.
 - If you change build options or dependencies, update the relevant workflow/script/docs file in the same PR.
+
+## GameHub PS5 Engine project direction
+
+- This engine is derived from Chiaki-ng and must preserve
+  its original copyright notices, attribution and license obligations.
+- GameHub provides the user-facing interface through a separate application.
+- Preserve the native GameHub IPC protocol and its compatibility
+  with the Electron application.
+- Keep stdout reserved for IPC messages in GameHub IPC mode.
+- Send diagnostic output to stderr without exposing sensitive data.
+- Preserve console discovery, registration, PSN authentication,
+  remote connectivity, wakeup, streaming, audio, video decoding,
+  controller input and haptic feedback.
+- Prioritize Windows support while maintaining a portable
+  architecture for future Linux support.
+- Separate UI-specific code from reusable engine functionality.
+- Do not remove Qt, QML or other dependencies until their actual
+  runtime and build dependencies have been audited.
+- Avoid unrelated changes and unnecessary third-party modifications.
+- Validate each incremental change with appropriate build
+  and regression tests before committing.
+- Legacy Chiaki-ng GitHub workflows have been removed.
+  GameHub-specific CI will be introduced separately.

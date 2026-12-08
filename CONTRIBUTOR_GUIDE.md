@@ -10,7 +10,7 @@ This file is a quick orientation for new contributors working on `chiaki-ng`.
 - desktop GUI code in [`gui/`](./gui)
 - command-line tooling in [`cli/`](./cli)
 - platform-specific frontends in [`android/`](./android) and [`switch/`](./switch)
-- build, packaging, and release scripts in [`scripts/`](./scripts) and [`.github/workflows/`](./.github/workflows)
+- build, packaging, and release scripts in [`scripts/`](./scripts)
 
 Most feature work on Linux/Windows/macOS goes through `lib/` plus `gui/`.
 
@@ -69,7 +69,7 @@ Key desktop files:
 
 - [`scripts/flatpak/`](./scripts/flatpak): Flatpak manifests and patches
 - [`scripts/build-*.sh`](./scripts): dependency and packaging helper scripts
-- [`.github/workflows/`](./.github/workflows): CI and release automation
+- GitHub Actions: GameHub-specific CI is planned but not configured yet.
 
 If a dependency version changes, check all three places:
 

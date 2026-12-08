@@ -1,36 +1,46 @@
 ---
 name: Bug report
-about: Create a report to help us improve
-title: "[BUG]"
+about: Report a bug in GameHub PS5 Engine
+title: "[BUG] "
 labels: ''
 assignees: ''
-
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+## Description
 
-**Debug Log**
-Please attach a log with verbose logging enabled.
+Describe the issue clearly.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+## Steps to reproduce
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+1.
+2.
+3.
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+## Expected behavior
 
-**Desktop (please complete the following information):**
- - OS: [e.g. SteamOS]
- - Version [e.g. 22]
- - Device [e.g. Steam Deck]
- - chiaki-ng Version [e.g. 1.6.2]
+Describe what should happen.
 
-**Additional context**
-Add any other context about the problem here.
+## Actual behavior
+
+Describe what happens instead.
+
+## Environment
+
+- Operating system and version:
+- Hardware:
+- GameHub version:
+- GameHub PS5 Engine version or commit:
+- Connection type (local or remote):
+- Console model:
+- Controller model (if relevant):
+
+## Logs
+
+Attach relevant engine logs and reproduction details.
+
+Remove sensitive information, authentication tokens,
+account identifiers and registration credentials before sharing.
+
+## Additional context
+
+Add screenshots or other relevant information.

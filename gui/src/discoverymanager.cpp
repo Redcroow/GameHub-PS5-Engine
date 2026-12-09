@@ -280,8 +280,12 @@ void DiscoveryManager::SetSettings(Settings *settings)
 	UpdateManualServices();
 }
 
-void DiscoveryManager::SendWakeup(const QString &host, const QByteArray &regist_key, bool ps5)
+void DiscoveryManager::SendWakeup(const QString &host, const QByteArray &regist_key, bool ps5, bool quiet)
 {
+    // IPC wakeup must not log pairing credentials or packet contents.
+    ChiakiLog silent_log;
+    chiaki_log_init(&silent_log, 0, [](ChiakiLogLevel, const char *, void *) {}, nullptr);
+    ChiakiLog *wake_log = quiet ? &silent_log : &log;
 	QByteArray key = regist_key;
 	for(size_t i=0; i<key.size(); i++)
 	{
@@ -296,15 +300,15 @@ void DiscoveryManager::SendWakeup(const QString &host, const QByteArray &regist_
 	uint64_t credential = (uint64_t)QString::fromUtf8(key).toULongLong(&ok, 16);
 	if(key.size() > 8 || !ok)
 	{
-		CHIAKI_LOGE(&log, "DiscoveryManager got invalid regist key for wakeup");
+		CHIAKI_LOGE(wake_log, "DiscoveryManager got invalid regist key for wakeup");
 		throw Exception("Invalid regist key");
 	}
-	char *ipv6 = strchr(host.toUtf8().data(), ':');
+	const bool ipv6 = host.contains(QLatin1Char(':'));
 	ChiakiErrorCode err;
 	if(ipv6)
-		err = chiaki_discovery_wakeup(&log, service_active_ipv6 ? &service_ipv6.discovery : nullptr, host.toUtf8().constData(), credential, ps5);
+		err = chiaki_discovery_wakeup(wake_log, service_active_ipv6 ? &service_ipv6.discovery : nullptr, host.toUtf8().constData(), credential, ps5);
 	else
-		err = chiaki_discovery_wakeup(&log, service_active ? &service.discovery : nullptr, host.toUtf8().constData(), credential, ps5);
+		err = chiaki_discovery_wakeup(wake_log, service_active ? &service.discovery : nullptr, host.toUtf8().constData(), credential, ps5);
 
 	if(err != CHIAKI_ERR_SUCCESS)
 		throw Exception(QString("Failed to send Packet: %1").arg(chiaki_error_string(err)));

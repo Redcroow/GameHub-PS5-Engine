@@ -8,6 +8,7 @@
 
 #include <QCoreApplication>
 #include <QHostAddress>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMap>
@@ -255,6 +256,73 @@ public:
         return mailbox.Get();
     }
 
+    // Qt owner thread only. Resolve the target from current discovery and
+    // the secure registration store, never from an address or key in IPC.
+    QString Wakeup(const QString &id)
+    {
+        if(state != QStringLiteral("running") || !discovery.GetActive())
+            return QStringLiteral("discovery_unavailable");
+        if(Settings::HasActivePsnOperation())
+            return QStringLiteral("operation_busy");
+
+        const auto snapshot = Get();
+        QJsonObject target;
+        for(const auto &value : snapshot.value("consoles").toArray())
+        {
+            const auto row = value.toObject();
+            if(row.value("id").toString() == id)
+            {
+                target = row;
+                break;
+            }
+        }
+        if(target.isEmpty() || target.value("type") != "ps5")
+            return QStringLiteral("console_not_found");
+        if(!target.value("registered").toBool())
+            return QStringLiteral("console_not_registered");
+        if(!target.value("reachable").toBool() ||
+           target.value("powerState") != "standby" ||
+           !target.value("address").isString())
+            return QStringLiteral("console_not_in_standby");
+
+        const QHostAddress address(target.value("address").toString());
+        if(address.isNull() || address.isLoopback() || address.isMulticast() ||
+           address == QHostAddress(QHostAddress::AnyIPv4) ||
+           address == QHostAddress(QHostAddress::AnyIPv6) ||
+           address == QHostAddress(QHostAddress::Broadcast))
+            return QStringLiteral("invalid_address");
+
+        const auto bytes = QByteArray::fromHex(id.toLatin1());
+        const HostMAC mac(reinterpret_cast<const uint8_t *>(bytes.constData()));
+        if(!settings.GetRegisteredHostRegistered(mac))
+            return QStringLiteral("console_not_registered");
+        const auto registered = settings.GetRegisteredHost(mac);
+        if(!chiaki_target_is_ps5(registered.GetTarget()) ||
+           registered.GetServerMAC() != mac)
+            return QStringLiteral("console_not_registered");
+
+        const auto key = registered.GetRPRegistKey();
+        const auto nul = key.indexOf('\0');
+        const auto hex = key.left(nul < 0 ? key.size() : nul);
+        static const QRegularExpression pattern(QStringLiteral("\\A[0-9a-fA-F]{1,8}\\z"));
+        if(!pattern.match(QString::fromLatin1(hex)).hasMatch())
+            return QStringLiteral("invalid_registration_key");
+
+        // Bound repeated sends without changing discovery's normal timeout.
+        if(last_wakeup.isValid() && last_wakeup.elapsed() < 2000)
+            return QStringLiteral("wakeup_busy");
+        last_wakeup.start();
+        try
+        {
+            discovery.SendWakeup(address.toString(), key, true, true);
+        }
+        catch(...)
+        {
+            return QStringLiteral("wakeup_send_failed");
+        }
+        return {}; // UDP send succeeded, not a confirmation of power state.
+    }
+
 private:
     static bool ValidId(const QString &id)
     {
@@ -322,6 +390,7 @@ private:
     // Destroy the manager before the captured state (reverse order).
     QString state = QStringLiteral("not_started");
     std::atomic<bool> start_requested{false};
+    QElapsedTimer last_wakeup;
     DiscoveryManager discovery;
 };
 
@@ -429,6 +498,11 @@ QJsonObject HandleOperationRequest(
                     response = registration.Cancel()
                         ? success("accepted")
                         : ErrorResponse(id, "no_active_registration");
+                }
+                else if(name == "console.wakeup")
+                {
+                    const auto error = discovery.Wakeup(params.value("consoleId").toString());
+                    response = error.isEmpty() ? success("sent") : ErrorResponse(id, error);
                 }
                 else if(name == "registration.begin")
                 {
@@ -553,6 +627,15 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
            redirect.toString().toUtf8().size() > 3072)
             return ErrorResponse(response_id, "invalid_request");
     }
+    else if(name == "console.wakeup")
+    {
+        const auto console_id = arguments.value("consoleId");
+        static const QRegularExpression pattern(QStringLiteral("\\A[0-9a-f]{12}\\z"));
+        if(arguments.size() != 1 || !console_id.isString() ||
+           !pattern.match(console_id.toString()).hasMatch() ||
+           console_id.toString() == "000000000000")
+            return ErrorResponse(response_id, "invalid_request");
+    }
     else if(name == "registration.begin")
     {
         const auto console_id = arguments.value("consoleId");
@@ -583,7 +666,8 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
        name == "psn.login.cancel" ||
        name == "registration.status" ||
        name == "registration.begin" ||
-       name == "registration.cancel")
+       name == "registration.cancel" ||
+       name == "console.wakeup")
         return HandleOperationRequest(
             auth, registration, discovery,
             name, arguments, id, stopping);

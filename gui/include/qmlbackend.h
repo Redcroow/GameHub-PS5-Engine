@@ -15,6 +15,7 @@
 #include <QFutureWatcher>
 #include <QFuture>
 #include <QAtomicInteger>
+#include <QPointer>
 #ifdef CHIAKI_HAVE_WEBENGINE
 #include <QQuickWebEngineProfile>
 #include <QWebEngineUrlRequestInterceptor>
@@ -114,6 +115,8 @@ public:
     Q_ENUM(PsnConnectState);
     QmlBackend(Settings *settings, QmlMainWindow *window, bool managed = false);
     bool managedStream() const { return managed_stream; }
+    bool managedSessionRetiring() const { return !managed_retiring_session.isNull(); }
+    void shutdownManagedSession();
     ~QmlBackend();
 
     QmlMainWindow *qmlWindow() const;
@@ -290,6 +293,9 @@ private:
     QmlSettings *settings_qml = {};
     QmlMainWindow *window = {};
     const bool managed_stream;
+    QPointer<StreamSession> managed_retiring_session;
+    QAtomicInteger<quint64> managed_frame_generation{0};
+    QObject *managed_frame_context = nullptr;
     StreamSession *session = {};
     QThread *frame_thread = {};
     QTimer *psn_reconnect_timer = {};

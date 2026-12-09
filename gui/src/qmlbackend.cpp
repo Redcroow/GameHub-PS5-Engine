@@ -1,4 +1,7 @@
 #include <QPointer>
+#include <QCoreApplication>
+#include <QEvent>
+#include <memory>
 
 #include "qmlbackend.h"
 #include <qtlogadapter.h>
@@ -266,6 +269,8 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window, bool managed)
     qmlRegisterUncreatableType<QmlSettings>(uri, 1, 0, "ChiakiSettings", {});
     qmlRegisterUncreatableType<StreamSession>(uri, 1, 0, "ChiakiSession", {});
 
+    if (managed_stream)
+        managed_frame_context = new QObject(this);
     QObject *frame_obj = new QObject();
     frame_thread = new QThread(frame_obj);
     frame_thread->setObjectName("frame");
@@ -497,6 +502,9 @@ void QmlBackend::teardownSession()
 
     GameHub::SetQtLogDestination(nullptr);
 
+    // Invalidate queued managed deliveries before the worker barrier.
+    if (managed_stream)
+        managed_frame_generation.fetchAndAddOrdered(1);
     // 1) Stop any new signal deliveries from the session, most importantly the
     //    frame-thread FfmpegFrameAvailable handler.
     session->disconnect();
@@ -511,9 +519,32 @@ void QmlBackend::teardownSession()
         QMetaObject::invokeMethod(frame_ctx, []() {}, Qt::BlockingQueuedConnection);
     }
 
+    // In managed mode the delivery context only receives frame callbacks.
+    // Discard those callbacks (and their owned frames) before destroying the
+    // decoder or graphics device. Legacy presentation remains unchanged.
+    if (managed_stream) {
+        QCoreApplication::removePostedEvents(managed_frame_context, QEvent::MetaCall);
+        managed_retiring_session = session;
+    }
     // 3) Safe now: schedule the deferred delete and drop the member.
     session->deleteLater();
     session = nullptr;
+}
+
+void QmlBackend::shutdownManagedSession()
+{
+    if (!managed_stream)
+        return;
+    if (session) {
+        session->Stop();
+        teardownSession();
+        emit sessionChanged(nullptr);
+        sleep_inhibit->release();
+    }
+    // The application event loop may already have stopped. Finish the
+    // deferred session destruction while the video device still exists.
+    if (managed_retiring_session)
+        delete managed_retiring_session.data();
 }
 
 QmlMainWindow *QmlBackend::qmlWindow() const
@@ -955,7 +986,8 @@ void QmlBackend::startSession(bool emit_session_changed)
 void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 {
     // Managed local sessions only; remote streaming will have its own entry point.
-    if (managed_stream && (connect_info.settings != settings ||
+    if (managed_stream && (managedSessionRetiring() ||
+            connect_info.settings != settings ||
             !chiaki_target_is_ps5(connect_info.target) || connect_info.host.isEmpty() ||
             !connect_info.duid.isEmpty() || connect_info.auto_regist)) {
         emit error(tr("Stream failed"), tr("Invalid managed local session"));
@@ -1124,7 +1156,10 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         return;
     }
 
-    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer]() {
+    const quint64 frame_generation = managed_frame_generation.loadAcquire();
+    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer, frame_generation]() {
+        if (managed_stream && managed_frame_generation.loadAcquire() != frame_generation)
+            return;
         ChiakiFfmpegDecoder *decoder = session->GetFfmpegDecoder();
         if (!decoder) {
             qCCritical(chiakiGui) << "Session has no FFmpeg decoder";
@@ -1158,14 +1193,32 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 
         const qint64 delivery_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         QmlMainWindow *target_window = window;
+        if (managed_stream) {
+            // Own the AVFrame even when a queued invocation is discarded.
+            struct OwnedFrame {
+                ChiakiFfmpegFrame value;
+                explicit OwnedFrame(const ChiakiFfmpegFrame &source) : value(source) {}
+                ~OwnedFrame() { av_frame_free(&value.frame); }
+            };
+            auto owned = std::make_shared<OwnedFrame>(frame);
+            QMetaObject::invokeMethod(managed_frame_context,
+                [this, target_window, owned, frame_generation, frames_lost, delivery_us]() {
+                    if (managed_frame_generation.loadAcquire() != frame_generation)
+                        return;
+                    auto delivery = owned->value;
+                    owned->value.frame = nullptr;
+                    target_window->presentFrame(delivery, frames_lost, delivery_us);
+                }, Qt::QueuedConnection);
+            return;
+        }
         QMetaObject::invokeMethod(target_window, [target_window, frame, frames_lost, delivery_us]() mutable {
             target_window->presentFrame(frame, frames_lost, delivery_us);
         });
     });
 
     StreamSession *session_for_connections = session;
-    connect(session, &StreamSession::SessionQuit, this, [this, session_for_connections](ChiakiQuitReason reason, const QString &reason_str) {
-        if (session != session_for_connections)
+    connect(session, &StreamSession::SessionQuit, this, [this, session_for_connections, frame_generation](ChiakiQuitReason reason, const QString &reason_str) {
+        if ((managed_stream && managed_frame_generation.loadAcquire() != frame_generation) || session != session_for_connections)
             return;
 
         if (chiaki_quit_reason_is_error(reason)) {
@@ -1197,7 +1250,9 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 #endif
     });
 
-    connect(session, &StreamSession::LoginPINRequested, this, [this, connect_info](bool incorrect) {
+    connect(session, &StreamSession::LoginPINRequested, this, [this, connect_info, frame_generation](bool incorrect) {
+        if (managed_stream && (managed_frame_generation.loadAcquire() != frame_generation || !session))
+            return;
         if (!connect_info.initial_login_pin.isEmpty() && incorrect == false)
             session->SetLoginPIN(connect_info.initial_login_pin);
         else
@@ -1213,7 +1268,10 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             setConnectState(PsnConnectState::DataConnectionStart);
     });
 
-    connect(session, &StreamSession::NicknameReceived, this, &QmlBackend::checkNickname);
+    connect(session, &StreamSession::NicknameReceived, this, [this, frame_generation](QString nickname) {
+        if (!managed_stream || managed_frame_generation.loadAcquire() == frame_generation)
+            checkNickname(nickname);
+    });
 
     const QPointer<Settings> auto_registration_settings(settings);
     const QPointer<StreamSession> auto_registration_session(session);
@@ -1228,8 +1286,8 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             finishAutoRegister(host);
         });
 
-    connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections]() {
-        if (session != session_for_connections)
+    connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections, frame_generation]() {
+        if ((managed_stream && managed_frame_generation.loadAcquire() != frame_generation) || session != session_for_connections)
             return;
 
         if (session_for_connections->IsConnected())

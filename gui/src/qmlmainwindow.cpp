@@ -2561,6 +2561,17 @@ QmlMainWindow::QmlMainWindow(const StreamSessionConnectInfo &connect_info)
 
 QmlMainWindow::~QmlMainWindow()
 {
+    if (managed_stream) {
+        backend->shutdownManagedSession();
+        hide();
+        drainRenderThread();
+        // A hidden window may not receive its final Expose event after exec().
+        if (quick_render->thread() == QThread::currentThread())
+            destroySwapchain();
+        else
+            QMetaObject::invokeMethod(quick_render,
+                [this] { destroySwapchain(); }, Qt::BlockingQueuedConnection);
+    }
     Q_ASSERT(!placebo_swapchain);
 
     // A normal exit isn't a crash, whether or not Vulkan showed a frame or the queued clear ran
@@ -2895,10 +2906,18 @@ void QmlMainWindow::setSettings(Settings *new_settings)
 
 void QmlMainWindow::show()
 {
+    // One QML root and one registered singleton for the managed engine lifetime.
+    if (managed_stream && quick_item) {
+        QWindow::show();
+        return;
+    }
     QQmlComponent component(qml_engine, QUrl(QStringLiteral("qrc:/Main.qml")));
     if (!component.isReady()) {
         qCCritical(chiakiGui) << "Component not ready\n" << component.errors();
-        QMetaObject::invokeMethod(QGuiApplication::instance(), &QGuiApplication::quit, Qt::QueuedConnection);
+        if (managed_stream)
+            QTimer::singleShot(0, this, [] { QCoreApplication::exit(1); });
+        else
+            QMetaObject::invokeMethod(QGuiApplication::instance(), &QGuiApplication::quit, Qt::QueuedConnection);
         return;
     }
 
@@ -2907,7 +2926,10 @@ void QmlMainWindow::show()
     quick_item = qobject_cast<QQuickItem*>(component.createWithInitialProperties(props));
     if (!quick_item) {
         qCCritical(chiakiGui) << "Failed to create root item\n" << component.errors();
-        QMetaObject::invokeMethod(QGuiApplication::instance(), &QGuiApplication::quit, Qt::QueuedConnection);
+        if (managed_stream)
+            QTimer::singleShot(0, this, [] { QCoreApplication::exit(1); });
+        else
+            QMetaObject::invokeMethod(QGuiApplication::instance(), &QGuiApplication::quit, Qt::QueuedConnection);
         return;
     }
     if (!pending_renderer_fallback_reason.isEmpty()) {

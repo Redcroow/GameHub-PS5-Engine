@@ -4,6 +4,8 @@
 #include <settings.h>
 #include <psnauthservice.h>
 #include <ps5registrationservice.h>
+#include <qmlmainwindow.h>
+#include <qmlbackend.h>
 #include <cstdio>
 
 #include <QCoreApplication>
@@ -394,6 +396,260 @@ private:
     DiscoveryManager discovery;
 };
 
+// All session/window actions run on the Qt owner thread. Only the small
+// public snapshot is read from the transport thread, including during GPU init.
+class ManagedLocalSession final : public QObject
+{
+public:
+    ManagedLocalSession(Settings &settings, DiscoverySnapshot &discovery)
+        : settings(settings), discovery(discovery)
+    {
+        QObject::connect(&timer, &QTimer::timeout, this, [this] { Refresh(); });
+        timer.setInterval(250);
+        Publish();
+    }
+
+    ~ManagedLocalSession() override
+    {
+        closing = true;
+        timer.stop();
+        window.reset(); // Managed window destructor stops and joins the session.
+        ReleaseLock();
+    }
+
+    QJsonObject Get() const
+    {
+        std::lock_guard<std::mutex> guard(status_mutex);
+        return status;
+    }
+
+    QString Start(const QString &id)
+    {
+        if(Busy())
+            return QStringLiteral("session_busy");
+        QString address;
+        const auto invalid = Resolve(id, address);
+        if(!invalid.isEmpty())
+            return invalid;
+        if(!Settings::TryBeginPsnOperation(this))
+            return QStringLiteral("operation_busy");
+        locked = true;
+        console_id = id;
+        phase = QStringLiteral("starting");
+        error.clear();
+        failure.clear();
+        launch_pending = true;
+        stop_requested = false;
+        elapsed.start();
+        Publish();
+        // Acknowledge the request before potentially expensive GPU initialization.
+        QTimer::singleShot(0, this, [this] {
+            if(!launch_pending)
+                return;
+            launch_pending = false;
+            launching = true;
+            Launch();
+            launching = false;
+            if(stop_requested && Busy()) {
+                stop_requested = false;
+                Stop();
+            }
+            Refresh();
+        });
+        timer.start();
+        return {};
+    }
+
+    QString Stop()
+    {
+        if(!Busy())
+            return QStringLiteral("no_active_session");
+        if(phase == "stopping")
+            return {};
+        if(launching) {
+            stop_requested = true;
+            return {};
+        }
+        if(launch_pending) {
+            launch_pending = false;
+            Finish();
+            return {};
+        }
+        phase = QStringLiteral("stopping");
+        elapsed.restart();
+        timer.start();
+        Publish();
+        if(window && window->getBackend()->qmlSession())
+            window->getBackend()->stopSession(false);
+        return {};
+    }
+
+private:
+    bool Busy() const { return phase == "starting" || phase == "connected" || phase == "stopping"; }
+
+    QString Resolve(const QString &id, QString &address) const
+    {
+        const auto snapshot = discovery.Get();
+        if(snapshot.value("discoveryState") != "running")
+            return QStringLiteral("discovery_unavailable");
+        QJsonObject target;
+        for(const auto &value : snapshot.value("consoles").toArray()) {
+            const auto row = value.toObject();
+            if(row.value("id").toString() == id) { target = row; break; }
+        }
+        if(target.isEmpty() || target.value("type") != "ps5")
+            return QStringLiteral("console_not_found");
+        if(!target.value("registered").toBool())
+            return QStringLiteral("console_not_registered");
+        if(!target.value("reachable").toBool() || target.value("powerState") != "ready" ||
+           !target.value("address").isString())
+            return QStringLiteral("console_not_ready");
+        const QHostAddress parsed(target.value("address").toString());
+        if(parsed.isNull() || parsed.isLoopback() || parsed.isMulticast() ||
+           parsed == QHostAddress(QHostAddress::AnyIPv4) ||
+           parsed == QHostAddress(QHostAddress::AnyIPv6) ||
+           parsed == QHostAddress(QHostAddress::Broadcast))
+            return QStringLiteral("invalid_address");
+        const auto bytes = QByteArray::fromHex(id.toLatin1());
+        const HostMAC mac(reinterpret_cast<const uint8_t *>(bytes.constData()));
+        if(!settings.GetRegisteredHostRegistered(mac))
+            return QStringLiteral("console_not_registered");
+        const auto registered = settings.GetRegisteredHost(mac);
+        if(!chiaki_target_is_ps5(registered.GetTarget()) || registered.GetServerMAC() != mac)
+            return QStringLiteral("console_not_registered");
+        address = parsed.toString();
+        return {};
+    }
+
+    void Launch()
+    {
+        try {
+            QString address;
+            if(!Resolve(console_id, address).isEmpty()) {
+                failure = QStringLiteral("console_not_ready");
+                Finish();
+                return;
+            }
+            const auto bytes = QByteArray::fromHex(console_id.toLatin1());
+            const HostMAC mac(reinterpret_cast<const uint8_t *>(bytes.constData()));
+            const auto registered = settings.GetRegisteredHost(mac);
+            if(!window) {
+                window = std::make_unique<QmlMainWindow>(&settings, false, true);
+                auto *backend = window->getBackend();
+                QObject::connect(backend, &QmlBackend::sessionError,
+                    this, [this](const QString &, const QString &) {
+                        if(Busy()) failure = QStringLiteral("session_failed");
+                    });
+                QObject::connect(backend, &QmlBackend::sessionChanged,
+                    this, [this](StreamSession *session) {
+                        if(session)
+                            QObject::connect(session, &StreamSession::ConnectedChanged,
+                                this, [this] { Refresh(); });
+                        Refresh();
+                    });
+            }
+            auto *backend = window->getBackend();
+            StreamSessionConnectInfo info(&settings, registered.GetTarget(),
+                address, QString(), registered.GetRPRegistKey(), registered.GetRPKey(),
+                registered.GetConsolePin(), QString(), false, false, false, false);
+            // Discovery resolved the LAN target. Keep the existing local profile.
+            info.video_profile = settings.GetVideoProfileLocalPS5();
+            backend->createSession(info);
+            if(!backend->qmlSession()) {
+                failure = QStringLiteral("session_start_failed");
+                return;
+            }
+            window->show();
+            window->requestActivate();
+        } catch(...) {
+            // Do not continue with a partially constructed graphics/session stack.
+            failure = QStringLiteral("session_start_failed");
+            error = failure;
+            phase = QStringLiteral("failed");
+            Publish();
+            QCoreApplication::exit(1);
+        }
+    }
+
+    void Refresh()
+    {
+        if(closing || !Busy() || launch_pending || launching)
+            return;
+        auto *backend = window ? window->getBackend() : nullptr;
+        auto *session = backend ? backend->qmlSession() : nullptr;
+        if(!session) {
+            if(backend && backend->managedSessionRetiring()) {
+                if(phase != "stopping") {
+                    phase = QStringLiteral("stopping");
+                    elapsed.restart();
+                    timer.start();
+                    Publish();
+                }
+                return;
+            }
+            Finish();
+            return;
+        }
+        if(phase == "starting" && session->GetConnected()) {
+            phase = QStringLiteral("connected");
+            timer.stop();
+            Publish();
+        } else if(phase == "starting" && elapsed.elapsed() >= 65000) {
+            failure = QStringLiteral("session_start_timeout");
+            Stop();
+        } else if(phase == "stopping" && elapsed.elapsed() >= 20000) {
+            // Fail closed; do not allow a second session over a stuck one.
+            error = QStringLiteral("session_stop_timeout");
+            phase = QStringLiteral("failed");
+            Publish();
+            QCoreApplication::exit(1);
+        }
+    }
+
+    void Finish()
+    {
+        timer.stop();
+        if(window)
+            window->hide();
+        error = failure;
+        phase = error.isEmpty() ? QStringLiteral("ended") : QStringLiteral("failed");
+        ReleaseLock();
+        Publish();
+    }
+
+    void ReleaseLock()
+    {
+        if(locked) {
+            Settings::EndPsnOperation(this);
+            locked = false;
+        }
+    }
+
+    void Publish()
+    {
+        std::lock_guard<std::mutex> guard(status_mutex);
+        status = {{"phase", phase}, {"error", error},
+                  {"consoleId", console_id.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(console_id)}};
+    }
+
+    Settings &settings;
+    DiscoverySnapshot &discovery;
+    std::unique_ptr<QmlMainWindow> window;
+    QTimer timer;
+    QElapsedTimer elapsed;
+    bool locked = false;
+    bool closing = false;
+    bool launch_pending = false;
+    bool launching = false;
+    bool stop_requested = false;
+    QString phase = QStringLiteral("idle");
+    QString error;
+    QString failure;
+    QString console_id;
+    mutable std::mutex status_mutex;
+    QJsonObject status;
+};
+
 // Only the transport worker writes protocol messages. Never log their contents.
 bool WriteMessage(HANDLE output, const QJsonObject &message)
 {
@@ -425,6 +681,7 @@ QJsonObject HandleOperationRequest(
     PsnAuthService &auth,
     Ps5RegistrationService &registration,
     DiscoverySnapshot &discovery,
+    ManagedLocalSession &stream,
     const QString &name,
     const QJsonObject &params,
     int id,
@@ -441,7 +698,7 @@ QJsonObject HandleOperationRequest(
 
     const bool queued = QMetaObject::invokeMethod(
         &auth,
-        [&auth, &registration, &discovery,
+        [&auth, &registration, &discovery, &stream,
          &stopping, dispatch, name, params, id] {
             if(stopping.load() || dispatch->abandoned.load())
                 return;
@@ -498,6 +755,12 @@ QJsonObject HandleOperationRequest(
                     response = registration.Cancel()
                         ? success("accepted")
                         : ErrorResponse(id, "no_active_registration");
+                }
+                else if(name == "session.start" || name == "session.stop")
+                {
+                    const auto error = name == "session.start"
+                        ? stream.Start(params.value("consoleId").toString()) : stream.Stop();
+                    response = error.isEmpty() ? success("accepted") : ErrorResponse(id, error);
                 }
                 else if(name == "console.wakeup")
                 {
@@ -592,6 +855,7 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
                           DiscoverySnapshot &discovery,
                           PsnAuthService &auth,
                           Ps5RegistrationService &registration,
+                          ManagedLocalSession &stream,
                           const std::atomic<bool> &stopping,
                           bool &subscribed, QJsonObject &last,
                           TransportMailbox &mailbox,
@@ -627,7 +891,7 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
            redirect.toString().toUtf8().size() > 3072)
             return ErrorResponse(response_id, "invalid_request");
     }
-    else if(name == "console.wakeup")
+    else if(name == "console.wakeup" || name == "session.start")
     {
         const auto console_id = arguments.value("consoleId");
         static const QRegularExpression pattern(QStringLiteral("\\A[0-9a-f]{12}\\z"));
@@ -660,6 +924,9 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
         return ErrorResponse(response_id, "invalid_request");
     }
 
+    if(name == "session.status")
+        return {{"type", "response"}, {"id", id}, {"ok", true}, {"result", stream.Get()}};
+
     if(name == "psn.status" ||
        name == "psn.login.begin" ||
        name == "psn.login.submit" ||
@@ -667,9 +934,10 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
        name == "registration.status" ||
        name == "registration.begin" ||
        name == "registration.cancel" ||
-       name == "console.wakeup")
+       name == "console.wakeup" ||
+       name == "session.start" || name == "session.stop")
         return HandleOperationRequest(
-            auth, registration, discovery,
+            auth, registration, discovery, stream,
             name, arguments, id, stopping);
 
     if(name == "discovery.start")
@@ -787,6 +1055,7 @@ int ReadRequests(HANDLE input, const std::atomic<bool> &stopping,
 int Serve(HANDLE output, const std::atomic<bool> &stopping,
           DiscoverySnapshot &discovery, PsnAuthService &auth,
           Ps5RegistrationService &registration,
+          ManagedLocalSession &stream,
           TransportMailbox &mailbox)
 {
     if(stopping.load())
@@ -822,7 +1091,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
                 bool shutdown = false;
                 const auto response = HandleRequest(
                     line, shutdown, discovery, auth,
-                    registration, stopping, subscribed, last,
+                    registration, stream, stopping, subscribed, last,
                     mailbox, operations_subscribed, last_operations);
                 if(!WriteMessage(output, response))
                     return stopping.load() ? 0 : 1;
@@ -876,6 +1145,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
     DiscoverySnapshot discovery(settings, mailbox);
     PsnAuthService auth(settings);
     Ps5RegistrationService registration(settings);
+    ManagedLocalSession stream(settings, discovery);
 
     // Both services and their public status live on the Qt thread.
     const auto publish_operations = [&] {
@@ -920,7 +1190,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
                             GetCurrentProcess(), &handle, THREAD_TERMINATE, FALSE, 0))
             return;
         writer_handle.store(handle);
-        try { exit_code.store(Serve(output, stopping, discovery, auth, registration, mailbox)); }
+        try { exit_code.store(Serve(output, stopping, discovery, auth, registration, stream, mailbox)); }
         catch(...) { exit_code.store(1); }
     }));
     QObject::connect(writer.get(), &QThread::finished, &app, [&]() {

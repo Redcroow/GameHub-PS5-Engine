@@ -50,10 +50,16 @@ async function main() {
     const idle = { phase: 'idle', error: '', consoleId: null }
     assert.deepEqual((await request('session.status')).result, idle)
     console.log('[PASS] Strict initial public session status')
+    assert.deepEqual((await request('session.subscribe')).result, idle)
+    assert.deepEqual((await request('session.subscribe')).result, idle)
+    assert.equal((await request('session.unsubscribe')).result, 'unsubscribed')
+    assert.equal((await request('session.unsubscribe')).result, 'unsubscribed')
+    assert.deepEqual((await request('session.subscribe')).result, idle)
+    console.log('[PASS] Subscribe, unsubscribe, resubscribe and idle baseline')
     const stopped = await request('session.stop')
     assert.equal(stopped.ok, false)
     assert.equal(stopped.error.code, 'no_active_session')
-    for (const command of ['session.status', 'session.stop']) {
+    for (const command of ['session.status', 'session.stop', 'session.subscribe', 'session.unsubscribe']) {
       const invalid = await request(command, { consoleId: 'aabbccddeeff' })
       assert.equal(invalid.ok, false)
       assert.equal(invalid.error.code, 'invalid_request')
@@ -89,7 +95,8 @@ async function main() {
       console.log('[PASS] Discovered unregistered console refused')
     } else console.log('[SKIP] No discovered console for unregistered scenario')
     assert.deepEqual((await request('session.status')).result, idle)
-    console.log('[PASS] Rejected requests did not create a session')
+    console.log('[PASS] Rejected requests did not create a session or emit a change')
+    assert.equal((await request('session.unsubscribe')).result, 'unsubscribed')
     assert.equal((await request('ping')).result, 'pong')
     assert.equal((await request('engine.shutdown')).result, 'shutting_down')
     assert.deepEqual(await closed, {code: 0, signal: null})

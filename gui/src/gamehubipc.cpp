@@ -95,11 +95,11 @@ namespace
 constexpr qsizetype MaxMessageBytes = 4096;
 constexpr qsizetype MaxResponseBytes = 64 * 1024; // excludes LF
 
-// One pending request and two latest snapshots. No pipe I/O under this lock.
+// One pending request and three latest snapshots. No pipe I/O under this lock.
 class TransportMailbox final
 {
 public:
-    enum class Work { Stop, End, Request, Snapshot, Operations };
+    enum class Work { Stop, End, Request, Snapshot, Operations, Session };
 
     void Publish(QJsonObject value)
     {
@@ -134,6 +134,22 @@ public:
         return operations_snapshot;
     }
 
+    void PublishSession(QJsonObject value)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(session_snapshot != value)
+        {
+            session_snapshot = std::move(value);
+            changed.notify_all();
+        }
+    }
+
+    QJsonObject GetSession() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return session_snapshot;
+    }
+
     bool Push(QByteArray line)
     {
         std::unique_lock<std::mutex> lock(mutex);
@@ -163,7 +179,8 @@ public:
     Work Next(
         bool subscribed, const QJsonObject &last,
         bool operations_subscribed, const QJsonObject &last_operations,
-        bool prefer_request, bool prefer_operations,
+        bool session_subscribed, const QJsonObject &last_session,
+        bool prefer_request, int next_channel,
         QByteArray &line, QJsonObject &value, int &code)
     {
         std::unique_lock<std::mutex> lock(mutex);
@@ -171,7 +188,8 @@ public:
             return stopped || input_done || request.has_value() ||
                    (subscribed && snapshot != last) ||
                    (operations_subscribed &&
-                    operations_snapshot != last_operations);
+                    operations_snapshot != last_operations) ||
+                   (session_subscribed && session_snapshot != last_session);
         });
         if(stopped)
             return Work::Stop;
@@ -187,20 +205,26 @@ public:
             operations_subscribed &&
             operations_snapshot != last_operations;
 
-        // Alternate between requests and notifications.
-        // Also alternate between both notification channels.
-        if((discovery_pending || operations_pending) &&
+        const bool session_pending = session_subscribed && session_snapshot != last_session;
+        // Alternate requests and notifications; rotate fairly across all channels.
+        if((discovery_pending || operations_pending || session_pending) &&
            (!request || !prefer_request))
         {
-            if(operations_pending &&
-               (!discovery_pending || prefer_operations))
+            for(int offset = 0; offset < 3; ++offset)
             {
-                value = operations_snapshot;
-                return Work::Operations;
+                switch((next_channel + offset) % 3)
+                {
+                    case 0:
+                        if(discovery_pending) { value = snapshot; return Work::Snapshot; }
+                        break;
+                    case 1:
+                        if(operations_pending) { value = operations_snapshot; return Work::Operations; }
+                        break;
+                    case 2:
+                        if(session_pending) { value = session_snapshot; return Work::Session; }
+                        break;
+                }
             }
-
-            value = snapshot;
-            return Work::Snapshot;
         }
         line = std::move(*request);
         request.reset();
@@ -213,6 +237,7 @@ private:
     std::condition_variable changed;
     QJsonObject snapshot;
     QJsonObject operations_snapshot;
+    QJsonObject session_snapshot;
     std::optional<QByteArray> request;
     bool stopped = false;
     bool input_done = false;
@@ -401,8 +426,8 @@ private:
 class ManagedLocalSession final : public QObject
 {
 public:
-    ManagedLocalSession(Settings &settings, DiscoverySnapshot &discovery)
-        : settings(settings), discovery(discovery)
+    ManagedLocalSession(Settings &settings, DiscoverySnapshot &discovery, TransportMailbox &mailbox)
+        : settings(settings), discovery(discovery), mailbox(mailbox)
     {
         QObject::connect(&timer, &QTimer::timeout, this, [this] { Refresh(); });
         timer.setInterval(250);
@@ -419,8 +444,7 @@ public:
 
     QJsonObject Get() const
     {
-        std::lock_guard<std::mutex> guard(status_mutex);
-        return status;
+        return mailbox.GetSession();
     }
 
     QString Start(const QString &id)
@@ -627,13 +651,13 @@ private:
 
     void Publish()
     {
-        std::lock_guard<std::mutex> guard(status_mutex);
-        status = {{"phase", phase}, {"error", error},
-                  {"consoleId", console_id.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(console_id)}};
+        mailbox.PublishSession({{"phase", phase}, {"error", error},
+                  {"consoleId", console_id.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(console_id)}});
     }
 
     Settings &settings;
     DiscoverySnapshot &discovery;
+    TransportMailbox &mailbox;
     std::unique_ptr<QmlMainWindow> window;
     QTimer timer;
     QElapsedTimer elapsed;
@@ -646,8 +670,6 @@ private:
     QString error;
     QString failure;
     QString console_id;
-    mutable std::mutex status_mutex;
-    QJsonObject status;
 };
 
 // Only the transport worker writes protocol messages. Never log their contents.
@@ -860,7 +882,8 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
                           bool &subscribed, QJsonObject &last,
                           TransportMailbox &mailbox,
                           bool &operations_subscribed,
-                          QJsonObject &last_operations)
+                          QJsonObject &last_operations,
+                          bool &session_subscribed, QJsonObject &last_session)
 {
     QJsonParseError parse_error;
     const auto document = QJsonDocument::fromJson(line, &parse_error);
@@ -926,6 +949,19 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
 
     if(name == "session.status")
         return {{"type", "response"}, {"id", id}, {"ok", true}, {"result", stream.Get()}};
+    if(name == "session.subscribe")
+    {
+        const auto snapshot = stream.Get();
+        last_session = snapshot;
+        session_subscribed = true;
+        return {{"type", "response"}, {"id", id}, {"ok", true}, {"result", snapshot}};
+    }
+    if(name == "session.unsubscribe")
+    {
+        session_subscribed = false;
+        last_session = QJsonObject{};
+        return {{"type", "response"}, {"id", id}, {"ok", true}, {"result", "unsubscribed"}};
+    }
 
     if(name == "psn.status" ||
        name == "psn.login.begin" ||
@@ -1065,12 +1101,14 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
 
     bool subscribed = false;
     bool operations_subscribed = false;
+    bool session_subscribed = false;
 
     bool prefer_request = true;
-    bool prefer_operations = true;
+    int next_channel = 0;
 
     QJsonObject last;
     QJsonObject last_operations;
+    QJsonObject last_session;
     while(!stopping.load())
     {
         QByteArray line;
@@ -1079,7 +1117,8 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
         switch(mailbox.Next(
             subscribed, last,
             operations_subscribed, last_operations,
-            prefer_request, prefer_operations,
+            session_subscribed, last_session,
+            prefer_request, next_channel,
             line, value, code))
         {
             case TransportMailbox::Work::Stop:
@@ -1092,7 +1131,8 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
                 const auto response = HandleRequest(
                     line, shutdown, discovery, auth,
                     registration, stream, stopping, subscribed, last,
-                    mailbox, operations_subscribed, last_operations);
+                    mailbox, operations_subscribed, last_operations,
+                    session_subscribed, last_session);
                 if(!WriteMessage(output, response))
                     return stopping.load() ? 0 : 1;
                 if(shutdown)
@@ -1106,7 +1146,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
                     return stopping.load() ? 0 : 1;
                 last = std::move(value);
                 prefer_request = true;
-                prefer_operations = true;
+                next_channel = 1;
                 break;
 
             case TransportMailbox::Work::Operations:
@@ -1119,7 +1159,15 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
 
                 last_operations = std::move(value);
                 prefer_request = true;
-                prefer_operations = false;
+                next_channel = 2;
+                break;
+
+            case TransportMailbox::Work::Session:
+                if(!WriteMessage(output, {{"type", "event"}, {"event", "session.changed"}, {"data", value}}))
+                    return stopping.load() ? 0 : 1;
+                last_session = std::move(value);
+                prefer_request = true;
+                next_channel = 0;
                 break;
         }
     }
@@ -1145,7 +1193,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
     DiscoverySnapshot discovery(settings, mailbox);
     PsnAuthService auth(settings);
     Ps5RegistrationService registration(settings);
-    ManagedLocalSession stream(settings, discovery);
+    ManagedLocalSession stream(settings, discovery, mailbox);
 
     // Both services and their public status live on the Qt thread.
     const auto publish_operations = [&] {

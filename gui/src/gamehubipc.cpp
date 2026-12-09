@@ -551,7 +551,7 @@ private:
             auto *backend = window->getBackend();
             StreamSessionConnectInfo info(&settings, registered.GetTarget(),
                 address, QString(), registered.GetRPRegistKey(), registered.GetRPKey(),
-                registered.GetConsolePin(), QString(), false, false, false, false);
+                registered.GetConsolePin(), QString(), false, true, false, false);
             // Discovery resolved the LAN target. Keep the existing local profile.
             info.video_profile = settings.GetVideoProfileLocalPS5();
             backend->createSession(info);

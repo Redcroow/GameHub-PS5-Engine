@@ -2907,9 +2907,14 @@ void QmlMainWindow::setSettings(Settings *new_settings)
 void QmlMainWindow::show()
 {
     // One QML root and one registered singleton for the managed engine lifetime.
-    if (managed_stream && quick_item) {
-        QWindow::show();
-        return;
+    if (managed_stream) {
+        setTitle(QStringLiteral("GameHub - PlayStation 5"));
+        setWindowAdjustable(false);
+        if (quick_item) {
+            fullscreenTime();
+            QWindow::showFullScreen();
+            return;
+        }
     }
     QQmlComponent component(qml_engine, QUrl(QStringLiteral("qrc:/Main.qml")));
     if (!component.isReady()) {
@@ -2938,6 +2943,12 @@ void QmlMainWindow::show()
         QMetaObject::invokeMethod(quick_item, "showRendererFallbackDialog",
                                   Q_ARG(QVariant, QVariant::fromValue(reason)));
     }
+    if (managed_stream) {
+        fullscreenTime();
+        QWindow::showFullScreen();
+        return;
+    }
+
     auto screen_size = QGuiApplication::primaryScreen()->availableSize();
     resize(screen_size);
 

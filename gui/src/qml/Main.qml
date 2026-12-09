@@ -136,7 +136,7 @@ Item {
         if (stack.depth > 1)
             stack.pop(stack.get(0));
         else
-            stack.replace(stack.get(0), mainViewComponent);
+            stack.replace(stack.get(0), Chiaki.managedStream ? managedIdleComponent : mainViewComponent);
     }
 
     function showStreamView() {
@@ -258,7 +258,7 @@ Item {
         id: stack
         anchors.fill: parent
         hoverEnabled: false
-        initialItem: mainViewComponent
+        initialItem: Chiaki.managedStream ? managedIdleComponent : mainViewComponent
         font.pixelSize: 20
 
         replaceEnter: Transition {
@@ -558,6 +558,11 @@ Item {
         function onWakeupStartInitiated() {
             stack.replace(stack.get(0), autoConnectViewComponent, {}, StackView.Immediate);
         }
+    }
+
+    Component {
+        id: managedIdleComponent
+        Item { }
     }
 
     Component {

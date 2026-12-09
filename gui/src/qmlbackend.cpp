@@ -253,11 +253,12 @@ void QmlRegist::regist_cb(ChiakiRegistEvent *event, void *user)
     }
 }
 
-QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
+QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window, bool managed)
     : QObject(window)
     , settings(settings)
     , settings_qml(new QmlSettings(settings, this))
     , window(window)
+    , managed_stream(managed)
 {
     const char *uri = "org.streetpea.chiaking";
     qmlRegisterSingletonInstance(uri, 1, 0, "Chiaki", this);
@@ -402,7 +403,8 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
             qCWarning(chiakiGui) << "Failed to resend Wakeup packet:" << e.what();
         }
     });
-    psn_auto_connect_timer->start(PSN_INTERNET_WAIT_SECONDS * 1000);
+    if (!managed_stream)
+        psn_auto_connect_timer->start(PSN_INTERNET_WAIT_SECONDS * 1000);
     sleep_inhibit = new SystemdInhibit(QGuiApplication::applicationName(), tr("Remote Play session"), "sleep", "delay", this);
     connect(sleep_inhibit, &SystemdInhibit::sleep, this, &QmlBackend::goToSleep);
     connect(sleep_inhibit, &SystemdInhibit::resume, this, &QmlBackend::resumeFromSleep);
@@ -416,7 +418,8 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     connect(windows_wake_sleep, &WindowsWakeSleep::wokeUp, this, &QmlBackend::resumeFromSleep);
     connect(windows_wake_sleep, &WindowsWakeSleep::sleeping, this, &QmlBackend::goToSleep);
 #endif
-    refreshPsnToken();
+    if (!managed_stream)
+        refreshPsnToken();
 }
 
 bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer)
@@ -536,6 +539,12 @@ void QmlBackend::updateAudioVolume()
 
 void QmlBackend::goToSleep()
 {
+    if (managed_stream) {
+        resume_session = false;
+        if (session)
+            session->Stop();
+        return;
+    }
     qCInfo(chiakiGui) << "About to sleep";
     if (session) {
         if (this->settings->GetSuspendAction() == SuspendAction::Sleep)
@@ -556,6 +565,10 @@ void QmlBackend::resumeFromSleep()
     }
     windows_wake_sleep->setWakeState(WindowsWakeState::Awake);
 #endif
+    if (managed_stream) {
+        resume_session = false;
+        return;
+    }
     if (resume_session) {
         qCInfo(chiakiGui) << "Resuming session...";
         resume_session = false;
@@ -592,7 +605,7 @@ QList<QmlController*> QmlBackend::qmlControllers() const
 
 bool QmlBackend::canChangeProfile() const
 {
-    return !Settings::HasActivePsnOperation() &&
+    return !managed_stream && !Settings::HasActivePsnOperation() &&
            !session && !resume_session &&
            !updating_psn_hosts && !psn_hosts_future.isRunning() &&
            !findChild<QmlRegist *>();
@@ -600,6 +613,9 @@ bool QmlBackend::canChangeProfile() const
 
 void QmlBackend::profileChanged()
 {
+    if (managed_stream)
+        return;
+
     psn_reconnect_timer->stop();
     psn_auto_connect_timer->stop();
     psn_hosts.clear();
@@ -717,7 +733,8 @@ bool QmlBackend::discoveryEnabled() const
 
 void QmlBackend::setDiscoveryEnabled(bool enabled)
 {
-    discovery_manager.SetActive(enabled);
+    // The IPC service owns discovery while streaming is managed by GameHub.
+    discovery_manager.SetActive(enabled && !managed_stream);
     emit discoveryEnabledChanged();
 }
 
@@ -868,7 +885,7 @@ QVariantList QmlBackend::hosts() const
 
 bool QmlBackend::autoConnect() const
 {
-    return auto_connect_mac.GetValue();
+    return !managed_stream && auto_connect_mac.GetValue();
 }
 
 void QmlBackend::psnCancel(bool stop_thread)
@@ -937,6 +954,13 @@ void QmlBackend::startSession(bool emit_session_changed)
 
 void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 {
+    // Managed local sessions only; remote streaming will have its own entry point.
+    if (managed_stream && (connect_info.settings != settings ||
+            !chiaki_target_is_ps5(connect_info.target) || connect_info.host.isEmpty() ||
+            !connect_info.duid.isEmpty() || connect_info.auto_regist)) {
+        emit error(tr("Stream failed"), tr("Invalid managed local session"));
+        return;
+    }
     pending_recovered_frame.storeRelaxed(0);
 
     if (autoConnect()) {
@@ -1244,6 +1268,15 @@ bool QmlBackend::closeRequested()
 {
     if (!session)
         return true;
+
+    if (managed_stream) {
+        // Never put the console to sleep implicitly when the window is closed.
+        if (session->IsConnected())
+            emit sessionStopDialogRequested();
+        else
+            session->Stop();
+        return false;
+    }
 
     bool stop = true;
     if (session->IsConnected()) {
@@ -1569,6 +1602,9 @@ void QmlBackend::setWebEngineHints(QQuickWebEngineProfile *profile)
 
 void QmlBackend::connectToHost(int index, QString nickname)
 {
+    if (managed_stream)
+        return;
+
     window->setWindowAdjustable(false);
     auto server = displayServerAt(index);
     if (!server.valid)
@@ -1694,6 +1730,13 @@ void QmlBackend::stopSession(bool sleep)
 {
     if (!session)
         return;
+
+    if (managed_stream) {
+        if (sleep)
+            session->GoToBed();
+        session->Stop();
+        return;
+    }
 
     if (!session_info.nickname.isEmpty())
     {
@@ -2602,6 +2645,9 @@ void QmlBackend::initPsnAuth(const QUrl &url, const QJSValue &callback)
 
 void QmlBackend::refreshAuth()
 {
+    if (managed_stream)
+        return;
+
     PSNToken *psnToken = new PSNToken(settings, this);
     connect(psnToken, &PSNToken::PSNTokenError, this, [this](const QString &error) {
         qCWarning(chiakiGui) << "Could not refresh token. Automatic PSN Connection Unavailable!" << error;
@@ -2618,6 +2664,9 @@ void QmlBackend::refreshAuth()
 
 void QmlBackend::updatePsnHosts()
 {
+    if (managed_stream)
+        return;
+
     if(updating_psn_hosts)
     {
         qCInfo(chiakiGui) << "Already updating psn hosts, skipping...";
@@ -2690,6 +2739,9 @@ void QmlBackend::updatePsnHostsThread()
 
 void QmlBackend::refreshPsnToken()
 {
+    if (managed_stream)
+        return;
+
     QString expiry_s = settings->GetPsnAuthTokenExpiry();
     QString refresh = settings->GetPsnRefreshToken();
     if(expiry_s.isEmpty() || refresh.isEmpty())

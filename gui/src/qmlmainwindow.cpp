@@ -2532,11 +2532,12 @@ private:
     QWindow *window = {};
 };
 
-QmlMainWindow::QmlMainWindow(Settings *settings, bool exit_app_on_stream_exit)
+QmlMainWindow::QmlMainWindow(Settings *settings, bool exit_app_on_stream_exit, bool managed)
     : QWindow()
     , settings(settings)
 {
-    init(settings, exit_app_on_stream_exit);
+    managed_stream = managed;
+    init(settings, exit_app_on_stream_exit && !managed_stream);
 }
 
 QmlMainWindow::QmlMainWindow(const StreamSessionConnectInfo &connect_info)
@@ -5161,7 +5162,7 @@ renderer_backend_ready:
         qml_engine->setIncubationController(quick_window->incubationController());
     connect(qml_engine, &QQmlEngine::quit, this, &QWindow::close);
 
-    backend = new QmlBackend(settings, this);
+    backend = new QmlBackend(settings, this, managed_stream);
     stats_overlay_widget = new StatsOverlayWidget(this, backend);
     connect(backend, &QmlBackend::sessionChanged, this, [this, exit_app_on_stream_exit](StreamSession *s) {
         const bool preserve_startup_warmup = s && startup_warmup_preserve_next_session_change;
@@ -5269,7 +5270,9 @@ renderer_backend_ready:
             quick_need_render.storeRelaxed(1);
             setStreamMaxFPS(60);
             setStreamWindowAdjustable(false);
-            if(qEnvironmentVariable("XDG_CURRENT_DESKTOP") != "gamescope")
+            if (managed_stream)
+                hide();
+            else if(qEnvironmentVariable("XDG_CURRENT_DESKTOP") != "gamescope")
             {
                 if(!this->settings->GetGeometry().isEmpty())
                 {
@@ -6439,6 +6442,14 @@ void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QSt
                                       Q_ARG(QString, title),
                                       Q_ARG(QString, message));
             backend->stopSession(false);
+        }
+
+        // Managed mode must never replace the parent's IPC process with a detached child.
+        if (managed_stream) {
+            QTimer::singleShot(0, QGuiApplication::instance(), [] {
+                QCoreApplication::exit(1);
+            });
+            return;
         }
 
         QProcess process;

@@ -102,7 +102,7 @@ public:
     };
     Q_ENUM(VideoPreset);
 
-    QmlMainWindow(Settings *settings,  bool exit_app_on_stream_exit = false);
+    QmlMainWindow(Settings *settings,  bool exit_app_on_stream_exit = false, bool managed = false);
     QmlMainWindow(const StreamSessionConnectInfo &connect_info);
     ~QmlMainWindow();
     void updateWindowType(WindowType type);
@@ -303,6 +303,7 @@ private:
     bool amd_card = false;
     bool nvidia_card = false;
     bool direct_stream = false;
+    bool managed_stream = false;
     std::atomic<qint64> queue_pts_origin_cached_us = -1;
     uint64_t next_frame_target_us = 0;
     double last_throttle_interval_s = 0.0;

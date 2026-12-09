@@ -1,5 +1,6 @@
 #include "psnaccountid.h"
 #include "jsonrequester.h"
+#include <psnauthflow.h>
 
 #include <qjsonobject.h>
 #include <QObject>
@@ -37,7 +38,13 @@ void PSNAccountID::GetPsnAccountId(QString redirectCode) {
 
     pending = {};
     request_revision = settings->GetPsnCredentialsRevision();
-    QString body = QString("grant_type=authorization_code&code=%1&scope=psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update&redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect&").arg(redirectCode);
+    QString body = GameHub::EncodePsnForm({
+        {"grant_type", "authorization_code"},
+        {"code", redirectCode},
+        {"scope", "psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update"},
+        {"redirect_uri",
+          QString::fromStdString(PSNAuth::REDIRECT_PAGE)}
+    });
     JsonRequester* requester = new JsonRequester(this);
     connect(requester, &JsonRequester::requestFinished, this, &PSNAccountID::handleAccessTokenResponse);
     connect(requester, &JsonRequester::requestError, this, &PSNAccountID::handleErrorResponse);

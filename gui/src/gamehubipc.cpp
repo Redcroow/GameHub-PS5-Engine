@@ -2,6 +2,7 @@
 #include <gamehubipc.h>
 #include <discoverymanager.h>
 #include <settings.h>
+#include <psnauthservice.h>
 #include <cstdio>
 
 #include <QCoreApplication>
@@ -19,6 +20,10 @@
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <future>
+#include <chrono>
+#include <exception>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -306,10 +311,106 @@ QJsonObject ErrorResponse(const QJsonValue &id, const QString &code)
             {"error", QJsonObject{{"code", code}}}};
 }
 
-// Only the public snapshot and activation request cross the thread boundary.
+// PSN operations execute exclusively on the owning Qt thread.
+QJsonObject HandlePsnRequest(
+    PsnAuthService &auth,
+    const QString &name,
+    const QJsonObject &params,
+    int id,
+    const std::atomic<bool> &stopping)
+{
+    struct Dispatch
+    {
+        std::promise<QJsonObject> response;
+        std::atomic<bool> abandoned{false};
+    };
+
+    auto dispatch = std::make_shared<Dispatch>();
+    auto result = dispatch->response.get_future();
+
+    const bool queued = QMetaObject::invokeMethod(
+        &auth,
+        [&auth, &stopping, dispatch, name, params, id] {
+            if(stopping.load() || dispatch->abandoned.load())
+                return;
+
+            try
+            {
+                const auto success = [id](const QJsonValue &value) {
+                    return QJsonObject{
+                        {"type", "response"},
+                        {"id", id},
+                        {"ok", true},
+                        {"result", value}
+                    };
+                };
+
+                QJsonObject response;
+
+                if(name == "psn.status")
+                {
+                    response = success(auth.GetStatus());
+                }
+                else if(name == "psn.login.begin")
+                {
+                    const auto url = auth.BeginLogin();
+
+                    response = url.isEmpty()
+                        ? ErrorResponse(id, "login_start_failed")
+                        : success(QJsonObject{
+                            {"loginUrl",
+                             QString::fromLatin1(url.toEncoded())}
+                        });
+                }
+                else if(name == "psn.login.submit")
+                {
+                    const auto redirect =
+                        params.value("redirect").toString().toUtf8();
+
+                    response = auth.SubmitRedirect(redirect)
+                        ? success("accepted")
+                        : ErrorResponse(id, "redirect_rejected");
+                }
+                else if(name == "psn.login.cancel")
+                {
+                    response = auth.Cancel()
+                        ? success("cancelled")
+                        : ErrorResponse(id, "no_active_login");
+                }
+                else
+                {
+                    response = ErrorResponse(id, "unknown_command");
+                }
+
+                dispatch->response.set_value(std::move(response));
+            }
+            catch(...)
+            {
+                dispatch->response.set_exception(
+                    std::current_exception());
+            }
+        },
+        Qt::QueuedConnection);
+
+    if(!queued ||
+       result.wait_for(std::chrono::seconds(2)) !=
+           std::future_status::ready)
+    {
+        dispatch->abandoned.store(true);
+
+        // Fail closed rather than leaving the transport blocked.
+        // The writer's existing error path shuts down the engine.
+        throw std::runtime_error("PSN dispatch unavailable");
+    }
+
+    return result.get();
+}
+
 QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
-                          DiscoverySnapshot &discovery, bool &subscribed,
-                          QJsonObject &last)
+                          DiscoverySnapshot &discovery,
+                          PsnAuthService &auth,
+                          const std::atomic<bool> &stopping,
+                          bool &subscribed, QJsonObject &last)
 {
     QJsonParseError parse_error;
     const auto document = QJsonDocument::fromJson(line, &parse_error);
@@ -324,10 +425,34 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
     const auto command = request.value("command");
     if(id <= 0 || !raw_id.isDouble() || request.size() != 4 ||
        request.value("type") != QJsonValue("request") ||
-       !command.isString() || !params.isObject() || !params.toObject().isEmpty())
+       !command.isString() || !params.isObject())
         return ErrorResponse(response_id, "invalid_request");
 
     const auto name = command.toString();
+    const auto arguments = params.toObject();
+
+    if(name == "psn.login.submit")
+    {
+        const auto redirect = arguments.value("redirect");
+
+        if(arguments.size() != 1 ||
+           !redirect.isString() ||
+           redirect.toString().isEmpty() ||
+           redirect.toString().toUtf8().size() > 3072)
+            return ErrorResponse(response_id, "invalid_request");
+    }
+    else if(!arguments.isEmpty())
+    {
+        return ErrorResponse(response_id, "invalid_request");
+    }
+
+    if(name == "psn.status" ||
+       name == "psn.login.begin" ||
+       name == "psn.login.submit" ||
+       name == "psn.login.cancel")
+        return HandlePsnRequest(
+            auth, name, arguments, id, stopping);
+
     if(name == "discovery.start")
     {
         if(!discovery.RequestStart())
@@ -406,7 +531,8 @@ int ReadRequests(HANDLE input, const std::atomic<bool> &stopping,
 
 // The sole writer owns the subscription and all protocol output ordering.
 int Serve(HANDLE output, const std::atomic<bool> &stopping,
-          DiscoverySnapshot &discovery, TransportMailbox &mailbox)
+          DiscoverySnapshot &discovery, PsnAuthService &auth,
+          TransportMailbox &mailbox)
 {
     if(stopping.load())
         return 0;
@@ -430,7 +556,9 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
             case TransportMailbox::Work::Request:
             {
                 bool shutdown = false;
-                const auto response = HandleRequest(line, shutdown, discovery, subscribed, last);
+                const auto response = HandleRequest(
+                    line, shutdown, discovery, auth,
+                    stopping, subscribed, last);
                 if(!WriteMessage(output, response))
                     return stopping.load() ? 0 : 1;
                 if(shutdown)
@@ -467,6 +595,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     TransportMailbox mailbox;
     DiscoverySnapshot discovery(settings, mailbox);
+    PsnAuthService auth(settings);
     std::atomic<bool> stopping{false};
     std::atomic<int> exit_code{1};
     std::atomic<HANDLE> reader_handle{nullptr};
@@ -492,7 +621,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
                             GetCurrentProcess(), &handle, THREAD_TERMINATE, FALSE, 0))
             return;
         writer_handle.store(handle);
-        try { exit_code.store(Serve(output, stopping, discovery, mailbox)); }
+        try { exit_code.store(Serve(output, stopping, discovery, auth, mailbox)); }
         catch(...) { exit_code.store(1); }
     }));
     QObject::connect(writer.get(), &QThread::finished, &app, [&]() {

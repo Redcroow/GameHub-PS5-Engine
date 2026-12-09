@@ -3,6 +3,7 @@
 #include <settings.h>
 #include <psntoken.h>
 #include <psnaccountid.h>
+#include "psn_auth_flow_checks.h"
 
 #include <QCoreApplication>
 #include <QTemporaryDir>
@@ -106,6 +107,8 @@ int main(int argc, char **argv)
     Settings settings(QString{});
 
     bool ok = true;
+
+    ok &= TestGameHubPsnAuthFlow(settings);
 
     ok &= Check(
         settings.GetPsnCredentials().accessToken.isEmpty(),

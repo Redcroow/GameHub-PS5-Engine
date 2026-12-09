@@ -2,6 +2,7 @@
 #include "psnaccountid.h"
 #include <qjsonobject.h>
 #include "jsonrequester.h"
+#include <psnauthflow.h>
 
 #include <QObject>
 #include <QDateTime>
@@ -43,7 +44,13 @@ void PSNToken::RefreshPsnToken(QString refreshToken) {
     }
 
     request_revision = settings->GetPsnCredentialsRevision();
-    QString body = QString("grant_type=refresh_token&refresh_token=%1&scope=psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update&redirect_uri=https://remoteplay.dl.playstation.net/remoteplay/redirect&").arg(refreshToken);
+    QString body = GameHub::EncodePsnForm({
+        {"grant_type", "refresh_token"},
+        {"refresh_token", refreshToken},
+        {"scope", "psn:clientapp referenceDataService:countryConfig.read pushNotification:webSocket.desktop.connect sessionManager:remotePlaySession.system.update"},
+        {"redirect_uri",
+          QString::fromStdString(PSNAuth::REDIRECT_PAGE)}
+    });
     JsonRequester* requester = new JsonRequester(this);
     connect(requester, &JsonRequester::requestFinished, this, &PSNToken::handleAccessTokenResponse);
     connect(requester, &JsonRequester::requestError, this, &PSNToken::handleErrorResponse);

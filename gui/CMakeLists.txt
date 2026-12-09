@@ -26,6 +26,9 @@ set(SOURCE_FILES
 	src/main.cpp
 	include/gamehubipc.h
 	src/gamehubipc.cpp
+    include/psnauthflow.h
+    include/psnauthservice.h
+    src/psnauthservice.cpp
 	include/discoverymanager.h
 	src/discoverymanager.cpp
 	include/unicastdiscovery.h
@@ -365,6 +368,10 @@ if(CHIAKI_ENABLE_TESTS)
 
     add_executable(gamehub-psn-credentials-test
         tests/psn_credentials_test.cpp
+        tests/psn_auth_flow_checks.h
+        include/psnauthflow.h
+        include/psnauthservice.h
+        src/psnauthservice.cpp
         include/psnaccountid.h
         src/psnaccountid.cpp
         include/psntoken.h

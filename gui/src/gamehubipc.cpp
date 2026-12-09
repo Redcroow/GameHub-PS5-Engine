@@ -3,6 +3,7 @@
 #include <discoverymanager.h>
 #include <settings.h>
 #include <psnauthservice.h>
+#include <ps5registrationservice.h>
 #include <cstdio>
 
 #include <QCoreApplication>
@@ -311,9 +312,11 @@ QJsonObject ErrorResponse(const QJsonValue &id, const QString &code)
             {"error", QJsonObject{{"code", code}}}};
 }
 
-// PSN operations execute exclusively on the owning Qt thread.
-QJsonObject HandlePsnRequest(
+// Account and registration operations execute on the Qt thread.
+QJsonObject HandleOperationRequest(
     PsnAuthService &auth,
+    Ps5RegistrationService &registration,
+    DiscoverySnapshot &discovery,
     const QString &name,
     const QJsonObject &params,
     int id,
@@ -330,7 +333,8 @@ QJsonObject HandlePsnRequest(
 
     const bool queued = QMetaObject::invokeMethod(
         &auth,
-        [&auth, &stopping, dispatch, name, params, id] {
+        [&auth, &registration, &discovery,
+         &stopping, dispatch, name, params, id] {
             if(stopping.load() || dispatch->abandoned.load())
                 return;
 
@@ -377,6 +381,71 @@ QJsonObject HandlePsnRequest(
                         ? success("cancelled")
                         : ErrorResponse(id, "no_active_login");
                 }
+                else if(name == "registration.status")
+                {
+                    response = success(registration.GetStatus());
+                }
+                else if(name == "registration.cancel")
+                {
+                    response = registration.Cancel()
+                        ? success("accepted")
+                        : ErrorResponse(id, "no_active_registration");
+                }
+                else if(name == "registration.begin")
+                {
+                    const auto console_id =
+                        params.value("consoleId").toString();
+
+                    const auto snapshot = discovery.Get();
+
+                    QJsonObject target;
+
+                    if(snapshot.value("discoveryState") == "running")
+                    {
+                        const auto consoles =
+                            snapshot.value("consoles").toArray();
+
+                        for(const auto &value : consoles)
+                        {
+                            const auto row = value.toObject();
+
+                            if(row.value("id").toString() == console_id)
+                            {
+                                target = row;
+                                break;
+                            }
+                        }
+                    }
+
+                    if(target.isEmpty() ||
+                       target.value("type") != "ps5")
+                    {
+                        response = ErrorResponse(
+                            id, "console_not_found");
+                    }
+                    else if(target.value("registered").toBool())
+                    {
+                        response = ErrorResponse(
+                            id, "already_registered");
+                    }
+                    else if(!target.value("reachable").toBool() ||
+                            target.value("powerState") != "ready" ||
+                            !target.value("address").isString())
+                    {
+                        response = ErrorResponse(
+                            id, "console_not_ready");
+                    }
+                    else
+                    {
+                        response = registration.Begin(
+                            console_id,
+                            target.value("address").toString(),
+                            params.value("pin").toString())
+                            ? success("accepted")
+                            : ErrorResponse(
+                                id, "registration_start_failed");
+                    }
+                }
                 else
                 {
                     response = ErrorResponse(id, "unknown_command");
@@ -400,7 +469,7 @@ QJsonObject HandlePsnRequest(
 
         // Fail closed rather than leaving the transport blocked.
         // The writer's existing error path shuts down the engine.
-        throw std::runtime_error("PSN dispatch unavailable");
+        throw std::runtime_error("Operation dispatch unavailable");
     }
 
     return result.get();
@@ -409,6 +478,7 @@ QJsonObject HandlePsnRequest(
 QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
                           DiscoverySnapshot &discovery,
                           PsnAuthService &auth,
+                          Ps5RegistrationService &registration,
                           const std::atomic<bool> &stopping,
                           bool &subscribed, QJsonObject &last)
 {
@@ -441,6 +511,25 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
            redirect.toString().toUtf8().size() > 3072)
             return ErrorResponse(response_id, "invalid_request");
     }
+    else if(name == "registration.begin")
+    {
+        const auto console_id = arguments.value("consoleId");
+        const auto pin = arguments.value("pin");
+
+        static const QRegularExpression id_pattern(
+            QStringLiteral("\\A[0-9a-f]{12}\\z"));
+
+        static const QRegularExpression pin_pattern(
+            QStringLiteral("\\A[0-9]{8}\\z"));
+
+        if(arguments.size() != 2 ||
+           !console_id.isString() ||
+           !pin.isString() ||
+           !id_pattern.match(console_id.toString()).hasMatch() ||
+           console_id.toString() == "000000000000" ||
+           !pin_pattern.match(pin.toString()).hasMatch())
+            return ErrorResponse(response_id, "invalid_request");
+    }
     else if(!arguments.isEmpty())
     {
         return ErrorResponse(response_id, "invalid_request");
@@ -449,9 +538,13 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
     if(name == "psn.status" ||
        name == "psn.login.begin" ||
        name == "psn.login.submit" ||
-       name == "psn.login.cancel")
-        return HandlePsnRequest(
-            auth, name, arguments, id, stopping);
+       name == "psn.login.cancel" ||
+       name == "registration.status" ||
+       name == "registration.begin" ||
+       name == "registration.cancel")
+        return HandleOperationRequest(
+            auth, registration, discovery,
+            name, arguments, id, stopping);
 
     if(name == "discovery.start")
     {
@@ -532,6 +625,7 @@ int ReadRequests(HANDLE input, const std::atomic<bool> &stopping,
 // The sole writer owns the subscription and all protocol output ordering.
 int Serve(HANDLE output, const std::atomic<bool> &stopping,
           DiscoverySnapshot &discovery, PsnAuthService &auth,
+          Ps5RegistrationService &registration,
           TransportMailbox &mailbox)
 {
     if(stopping.load())
@@ -558,7 +652,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
                 bool shutdown = false;
                 const auto response = HandleRequest(
                     line, shutdown, discovery, auth,
-                    stopping, subscribed, last);
+                    registration, stopping, subscribed, last);
                 if(!WriteMessage(output, response))
                     return stopping.load() ? 0 : 1;
                 if(shutdown)
@@ -596,6 +690,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
     TransportMailbox mailbox;
     DiscoverySnapshot discovery(settings, mailbox);
     PsnAuthService auth(settings);
+    Ps5RegistrationService registration(settings);
     std::atomic<bool> stopping{false};
     std::atomic<int> exit_code{1};
     std::atomic<HANDLE> reader_handle{nullptr};
@@ -621,7 +716,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
                             GetCurrentProcess(), &handle, THREAD_TERMINATE, FALSE, 0))
             return;
         writer_handle.store(handle);
-        try { exit_code.store(Serve(output, stopping, discovery, auth, mailbox)); }
+        try { exit_code.store(Serve(output, stopping, discovery, auth, registration, mailbox)); }
         catch(...) { exit_code.store(1); }
     }));
     QObject::connect(writer.get(), &QThread::finished, &app, [&]() {

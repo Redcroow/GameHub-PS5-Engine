@@ -29,6 +29,8 @@ set(SOURCE_FILES
     include/psnauthflow.h
     include/psnauthservice.h
     src/psnauthservice.cpp
+    include/ps5registrationservice.h
+    src/ps5registrationservice.cpp
 	include/discoverymanager.h
 	src/discoverymanager.cpp
 	include/unicastdiscovery.h
@@ -369,6 +371,9 @@ if(CHIAKI_ENABLE_TESTS)
     add_executable(gamehub-psn-credentials-test
         tests/psn_credentials_test.cpp
         tests/psn_auth_flow_checks.h
+        tests/ps5_registration_checks.h
+        include/ps5registrationservice.h
+        src/ps5registrationservice.cpp
         include/psnauthflow.h
         include/psnauthservice.h
         src/psnauthservice.cpp

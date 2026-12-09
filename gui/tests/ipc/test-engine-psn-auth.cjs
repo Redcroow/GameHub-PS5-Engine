@@ -293,6 +293,83 @@ async function main() {
           })
         })
 
+        await check('Initial registration status', async () => {
+          assert.deepEqual(await success('registration.status'), {
+            phase: 'idle',
+            error: '',
+            consoleId: null
+          })
+        })
+
+        await check('Registration schemas validated', async () => {
+          const valid = {
+            consoleId: '020000000001',
+            pin: '01234567'
+          }
+
+          for (const params of [
+            {},
+            { consoleId: valid.consoleId },
+            { pin: valid.pin },
+            { ...valid, address: '192.0.2.10' },
+            { ...valid, consoleId: 'invalid' },
+            { ...valid, consoleId: '000000000000' },
+            { ...valid, consoleId: 'ABCDEF012345' },
+            { ...valid, pin: 12345678 },
+            { ...valid, pin: '1234567' },
+            { ...valid, pin: '123456789' },
+            { ...valid, pin: '1234567A' },
+            { ...valid, pin: '12345678\\n' }
+          ]) {
+            await rejected(
+              'registration.begin',
+              params,
+              'invalid_request'
+            )
+          }
+
+          await rejected(
+            'registration.status',
+            { extra: true },
+            'invalid_request'
+          )
+
+          await rejected(
+            'registration.cancel',
+            { extra: true },
+            'invalid_request'
+          )
+        })
+
+        await check('Undiscovered console cannot be registered', async () => {
+          await rejected(
+            'registration.begin',
+            {
+              consoleId: '020000000001',
+              pin: '01234567'
+            },
+            'console_not_found'
+          )
+        })
+
+        await check('Inactive registration cancellation refused', async () => {
+          await rejected(
+            'registration.cancel',
+            {},
+            'no_active_registration'
+          )
+        })
+
+        await check('Rejected registration leaves state unchanged', async () => {
+          assert.deepEqual(await success('registration.status'), {
+            phase: 'idle',
+            error: '',
+            consoleId: null
+          })
+
+          assert.equal(await success('ping'), 'pong')
+        })
+
         await check('Shutdown during active browser login', async () => {
           await begin()
 
@@ -311,9 +388,9 @@ async function main() {
       })()
     ])
 
-    assert.equal(completed, 12)
+    assert.equal(completed, 17)
 
-    console.log('[SUCCESS] 12/12 native PSN IPC checks passed')
+    console.log('[SUCCESS] 17/17 native PSN and registration IPC checks passed')
   } catch {
     // Do not display assertion values or raw protocol messages.
     console.error('[FAIL]', currentCheck)

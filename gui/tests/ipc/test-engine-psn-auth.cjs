@@ -74,6 +74,38 @@ async function main() {
 
   let id = 0
 
+  const operationEvents = []
+
+  function validateOperations(data) {
+    assert.deepEqual(
+      Object.keys(data).sort(),
+      ['psn', 'registration']
+    )
+
+    assert.deepEqual(
+      Object.keys(data.psn).sort(),
+      ['accessTokenExpired', 'credentialsStored', 'error', 'phase']
+    )
+
+    assert.deepEqual(
+      Object.keys(data.registration).sort(),
+      ['consoleId', 'error', 'phase']
+    )
+
+    assert.equal(typeof data.psn.credentialsStored, 'boolean')
+    assert.equal(typeof data.psn.accessTokenExpired, 'boolean')
+    assert.equal(typeof data.psn.phase, 'string')
+    assert.equal(typeof data.psn.error, 'string')
+
+    assert.equal(typeof data.registration.phase, 'string')
+    assert.equal(typeof data.registration.error, 'string')
+
+    assert.ok(
+      data.registration.consoleId === null ||
+      /^[0-9a-f]{12}$/.test(data.registration.consoleId)
+    )
+  }
+
   async function next() {
     const item = await messages.next()
 
@@ -102,8 +134,31 @@ async function main() {
       })
     })
 
-    const reply = await next()
+    let reply
 
+    for (let count = 0; count < 128; count++) {
+      const message = await next()
+
+      if (message.type !== 'event') {
+        reply = message
+        break
+      }
+
+      assert.deepEqual(
+        Object.keys(message).sort(),
+        ['data', 'event', 'type']
+      )
+
+      assert.equal(message.event, 'operations.changed')
+
+      validateOperations(message.data)
+
+      operationEvents.push(message.data)
+
+      assert.ok(operationEvents.length <= 64)
+    }
+
+    assert.ok(reply)
     assert.equal(reply.type, 'response')
     assert.equal(reply.id, requestId)
 
@@ -123,6 +178,30 @@ async function main() {
 
     assert.equal(reply.ok, false)
     assert.deepEqual(reply.error, { code })
+  }
+
+  async function waitForOperation(predicate, start) {
+    const deadline = Date.now() + 5000
+
+    while (Date.now() < deadline) {
+      const event = operationEvents.slice(start).find(predicate)
+
+      if (event) return event
+
+      assert.equal(await success('ping'), 'pong')
+
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+
+    throw new Error('Expected operation event not received')
+  }
+
+  async function flushMessages() {
+    for (let i = 0; i < 5; i++) {
+      assert.equal(await success('ping'), 'pong')
+
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
   }
 
   function passed(name) {
@@ -370,6 +449,151 @@ async function main() {
           assert.equal(await success('ping'), 'pong')
         })
 
+        await check('Operation subscription schemas validated', async () => {
+          await rejected(
+            'operations.subscribe',
+            { extra: true },
+            'invalid_request'
+          )
+
+          await rejected(
+            'operations.unsubscribe',
+            { extra: true },
+            'invalid_request'
+          )
+        })
+
+        await check('Operation subscription returns public baseline', async () => {
+          const baseline = await success('operations.subscribe')
+
+          validateOperations(baseline)
+
+          assert.deepEqual(
+            baseline.psn,
+            await success('psn.status')
+          )
+
+          assert.deepEqual(
+            baseline.registration,
+            await success('registration.status')
+          )
+
+          assert.equal(baseline.psn.phase, 'failed')
+          assert.equal(baseline.registration.phase, 'idle')
+
+          await flushMessages()
+
+          assert.equal(operationEvents.length, 0)
+        })
+
+        await check('Login changes are published without status requests', async () => {
+          const start = operationEvents.length
+
+          await begin()
+
+          const event = await waitForOperation(
+            value => value.psn.phase === 'awaiting_redirect',
+            start
+          )
+
+          assert.equal(event.psn.error, '')
+          assert.equal(event.psn.credentialsStored, false)
+          assert.equal(event.registration.phase, 'idle')
+        })
+
+        await check('Cancellation publishes one new state without duplicates', async () => {
+          const start = operationEvents.length
+
+          assert.equal(
+            await success('psn.login.cancel'),
+            'cancelled'
+          )
+
+          await waitForOperation(
+            value => value.psn.phase === 'cancelled',
+            start
+          )
+
+          await flushMessages()
+
+          const events = operationEvents.slice(start)
+
+          assert.equal(events.length, 1)
+          assert.equal(events[0].psn.phase, 'cancelled')
+        })
+
+        await check('Unsubscription stops events and resubscription restores current state', async () => {
+          assert.equal(
+            await success('operations.unsubscribe'),
+            'unsubscribed'
+          )
+
+          const count = operationEvents.length
+
+          await begin()
+
+          await flushMessages()
+
+          assert.equal(operationEvents.length, count)
+
+          const baseline = await success('operations.subscribe')
+
+          validateOperations(baseline)
+          assert.equal(baseline.psn.phase, 'awaiting_redirect')
+
+          const start = operationEvents.length
+
+          assert.equal(
+            await success('psn.login.cancel'),
+            'cancelled'
+          )
+
+          await waitForOperation(
+            value => value.psn.phase === 'cancelled',
+            start
+          )
+        })
+
+        await check('Discovery and operation subscriptions are independent', async () => {
+          const discovery = await success('consoles.subscribe')
+
+          assert.equal(discovery.discoveryState, 'not_started')
+          assert.deepEqual(discovery.consoles, [])
+
+          const start = operationEvents.length
+
+          await begin()
+
+          await waitForOperation(
+            value => value.psn.phase === 'awaiting_redirect',
+            start
+          )
+
+          assert.equal(
+            await success('consoles.unsubscribe'),
+            'unsubscribed'
+          )
+
+          const cancelStart = operationEvents.length
+
+          assert.equal(
+            await success('psn.login.cancel'),
+            'cancelled'
+          )
+
+          await waitForOperation(
+            value => value.psn.phase === 'cancelled',
+            cancelStart
+          )
+
+          assert.equal(
+            await success('operations.unsubscribe'),
+            'unsubscribed'
+          )
+
+          await flushMessages()
+        })
+
         await check('Shutdown during active browser login', async () => {
           await begin()
 
@@ -388,9 +612,9 @@ async function main() {
       })()
     ])
 
-    assert.equal(completed, 17)
+    assert.equal(completed, 23)
 
-    console.log('[SUCCESS] 17/17 native PSN and registration IPC checks passed')
+    console.log('[SUCCESS] 23/23 native PSN, registration and notification IPC checks passed')
   } catch {
     // Do not display assertion values or raw protocol messages.
     console.error('[FAIL]', currentCheck)

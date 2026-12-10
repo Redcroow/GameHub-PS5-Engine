@@ -9,8 +9,18 @@ Item {
     id: root
     property list<Item> restoreFocusItems
     property bool initialAsk: false
+
+    readonly property bool rendererFallbackActive:
+        rendererFallbackWindow.visible
     readonly property bool preferSeparateStreamSettingsWindows: Chiaki.window.runtimeRendererBackend === 1 && Chiaki.session
     property bool useSeparateStreamSettingsWindows: false
+
+    // Managed streaming: the bottom menu owns the input grab for
+    // the whole settings hierarchy.
+    property string managedStreamSettingsPage: ""
+    readonly property bool managedStreamSettingsActive:
+        managedStreamSettingsPage !== ""
+    signal managedStreamSettingsClosed(string page)
     Material.theme: Material.Dark
     Material.accent: "#00a7ff"
 
@@ -43,6 +53,168 @@ Item {
             Chiaki.autoRegister()
         else
             showRegistDialog(host, ps5);
+    }
+
+    function managedSettingsLoader(page) {
+        switch (page) {
+        case "display":
+            return useSeparateStreamSettingsWindows
+                ? separateDisplaySettingsLoader : displaySettingsLoader;
+        case "placebo":
+            return useSeparateStreamSettingsWindows
+                ? separatePlaceboSettingsLoader : placeboSettingsLoader;
+        case "color":
+            return useSeparateStreamSettingsWindows
+                ? separateColorMappingSettingsLoader : colorMappingSettingsLoader;
+        default:
+            return null;
+        }
+    }
+
+    function validSettingsFocus(loader, item) {
+        if (!loader || !loader.item || !item || !item.visible || !item.enabled)
+            return false;
+        for (let parentItem = item; parentItem; parentItem = parentItem.parent) {
+            if (parentItem === loader.item)
+                return true;
+        }
+        return false;
+    }
+
+    function saveManagedSettingsFocus() {
+        const loader = managedSettingsLoader(managedStreamSettingsPage);
+        if (!loader || !loader.item)
+            return;
+        const window = loader.Window.window;
+        const item = window ? window.activeFocusItem : null;
+        if (validSettingsFocus(loader, item))
+            loader.item.restoreFocusItem = item;
+    }
+
+    function focusManagedStreamSettings() {
+        if (!managedStreamSettingsActive || !Chiaki.session)
+            return;
+        const loader = managedSettingsLoader(managedStreamSettingsPage);
+        if (!loader || !loader.item || !loader.visible)
+            return;
+        const window = loader.Window.window;
+        if (useSeparateStreamSettingsWindows && window && window.visible) {
+            window.raise();
+            window.requestActivate();
+        }
+        const restore = loader.item.restoreFocusItem;
+        loader.item.restoreFocusItem = null;
+        if (validSettingsFocus(loader, restore)) {
+            restore.forceActiveFocus(Qt.TabFocusReason);
+            return;
+        }
+        const current = window ? window.activeFocusItem : null;
+        if (current !== loader.item && validSettingsFocus(loader, current))
+            return;
+
+        const item = loader.item.mainItem.nextItemInFocusChain();
+        if (validSettingsFocus(loader, item))
+            item.forceActiveFocus(Qt.TabFocusReason);
+        else
+            loader.item.forceActiveFocus(Qt.TabFocusReason);
+    }
+
+    function openManagedStreamSettings(page) {
+        if (!Chiaki.managedStream || !Chiaki.session ||
+                rendererFallbackActive ||
+                (page !== "display" && page !== "placebo" && page !== "color"))
+            return false;
+        if (page === managedStreamSettingsPage) {
+            focusManagedStreamSettings();
+            return true;
+        }
+        if (!managedStreamSettingsActive)
+            useSeparateStreamSettingsWindows = preferSeparateStreamSettingsWindows;
+        const loader = managedSettingsLoader(page);
+        if (!loader || loader.status !== Loader.Ready) {
+            if (!managedStreamSettingsActive)
+                useSeparateStreamSettingsWindows = false;
+            return false;
+        }
+
+        saveManagedSettingsFocus();
+        managedStreamSettingsPage = page;
+        displaySettingsRect.opacity = 0.0;
+        placeboSettingsRect.opacity = 0.0;
+        colorMappingSettingsRect.opacity = 0.0;
+        if (page === "display")
+            displaySettingsRect.opacity = 0.8;
+        else if (page === "placebo")
+            placeboSettingsRect.opacity = 0.8;
+        else
+            colorMappingSettingsRect.opacity = 0.8;
+        focusManagedStreamSettings();
+        Qt.callLater(root.focusManagedStreamSettings);
+        Chiaki.window.requestOverlayUpdate();
+        return true;
+    }
+
+    function clearManagedStreamSettings(restoreMenu) {
+        if (!managedStreamSettingsActive)
+            return;
+        const previous = managedStreamSettingsPage;
+        if (restoreMenu)
+            saveManagedSettingsFocus();
+        else {
+            // Do not retain a stale focus target on session interruption.
+            for (const page of ["display", "placebo", "color"]) {
+                const loader = managedSettingsLoader(page);
+                if (loader && loader.item)
+                    loader.item.restoreFocusItem = null;
+            }
+        }
+        displaySettingsRect.opacity = 0.0;
+        placeboSettingsRect.opacity = 0.0;
+        colorMappingSettingsRect.opacity = 0.0;
+        useSeparateStreamSettingsWindows = false;
+        managedStreamSettingsPage = "";
+        if (restoreMenu && Chiaki.session)
+            managedStreamSettingsClosed(previous);
+        Chiaki.window.requestOverlayUpdate();
+    }
+
+    function focusSeparateStreamSettingsWindow() {
+        if (managedStreamSettingsActive) {
+            focusManagedStreamSettings();
+            return;
+        }
+        if (!useSeparateStreamSettingsWindows || !Chiaki.session)
+            return;
+
+        let window = null;
+        let loader = null;
+
+        if (separateDisplaySettingsWindow.visible) {
+            window = separateDisplaySettingsWindow;
+            loader = separateDisplaySettingsLoader;
+        } else if (separatePlaceboSettingsWindow.visible) {
+            window = separatePlaceboSettingsWindow;
+            loader = separatePlaceboSettingsLoader;
+        } else if (separateColorMappingSettingsWindow.visible) {
+            window = separateColorMappingSettingsWindow;
+            loader = separateColorMappingSettingsLoader;
+        }
+
+        if (!window || !loader || !loader.item)
+            return;
+
+        window.raise();
+        window.requestActivate();
+
+        const current = window.activeFocusItem;
+
+        if (!current || current === window.contentItem ||
+                current === loader || current === loader.item) {
+            const item = loader.item.mainItem.nextItemInFocusChain();
+
+            if (item)
+                item.forceActiveFocus(Qt.TabFocusReason);
+        }
     }
 
     function openDisplaySettings() {
@@ -86,6 +258,13 @@ Item {
     }
 
     function closeDialog() {
+        if (managedStreamSettingsActive) {
+            if (managedStreamSettingsPage === "color")
+                openManagedStreamSettings("placebo");
+            else
+                clearManagedStreamSettings(true);
+            return;
+        }
        if(displaySettingsRect.opacity) {
         displaySettingsRect.opacity = 0.0;
         const loader = useSeparateStreamSettingsWindows ? separateDisplaySettingsLoader : displaySettingsLoader;
@@ -112,6 +291,7 @@ Item {
     }
 
     function showMainView() {
+        clearManagedStreamSettings(false);
         if(displaySettingsRect.opacity) {
             displaySettingsRect.opacity = 0.0;
             const loader = useSeparateStreamSettingsWindows ? separateDisplaySettingsLoader : displaySettingsLoader;
@@ -140,6 +320,7 @@ Item {
     }
 
     function showStreamView() {
+        clearManagedStreamSettings(false);
         stack.replace(stack.get(0), streamViewComponent);
     }
 
@@ -168,6 +349,13 @@ Item {
     }
 
     function showRendererFallbackDialog(reason) {
+        if (Chiaki.managedStream &&
+                Chiaki.window.runtimeRendererBackend === 1) {
+            rendererFallbackWindow.reason = reason;
+            rendererFallbackWindow.pending = true;
+            return;
+        }
+
         showInfoDialog(qsTr("Renderer Fallback"),
                        qsTr("Vulkan renderer is unavailable and chiaki-ng switched to OpenGL.\n\nReason: %1").arg(reason));
     }
@@ -199,6 +387,11 @@ Item {
     }
 
     function showPlaceboColorMappingDialog() {
+        if (managedStreamSettingsActive) {
+            if (managedStreamSettingsPage === "placebo")
+                openManagedStreamSettings("color");
+            return;
+        }
         if(placeboSettingsRect.opacity)
         {
             root.closeDialog();
@@ -280,18 +473,45 @@ Item {
         }
     }
 
+    // Echelle logique commune des interfaces de streaming.
+    readonly property real gameHubOverlayScale: {
+        if (width <= 0 || height <= 0)
+            return 1
+
+        const h = Math.min(height, width * 9 / 16)
+
+        if (h <= 720)
+            return Math.max(0.01, 0.65 * h / 720)
+
+        if (h <= 1080)
+            return 0.65 + 0.15 * (h - 720) / 360
+
+        if (h <= 1440)
+            return 0.8 + 0.2 * (h - 1080) / 360
+
+        return Math.min(1.5, h / 1440)
+    }
+
     Rectangle {
         id: placeboSettingsRect
         opacity: 0.0
         visible: opacity && !useSeparateStreamSettingsWindows
-        height: 650
-        width: 1200
+        height: Math.round(650 * root.gameHubOverlayScale)
+        width: Math.round(1200 * root.gameHubOverlayScale)
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
         color: Material.background
         Loader {
-            anchors.fill: parent
             id: placeboSettingsLoader
+
+            readonly property real gameHubContentScale:
+                root.gameHubOverlayScale
+
+            width: parent.width / gameHubContentScale
+            height: parent.height / gameHubContentScale
+
+            transformOrigin: Item.TopLeft
+            scale: gameHubContentScale
             sourceComponent: placeboSettingsDialogComponent
         }
     }
@@ -300,13 +520,21 @@ Item {
         opacity: 0.0
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
-        height: 500
-        width: 1200
+        height: Math.round(500 * root.gameHubOverlayScale)
+        width: Math.round(1200 * root.gameHubOverlayScale)
         visible: opacity && !useSeparateStreamSettingsWindows
         color: Material.background
         Loader {
-            anchors.fill: parent
             id: displaySettingsLoader
+
+            readonly property real gameHubContentScale:
+                root.gameHubOverlayScale
+
+            width: parent.width / gameHubContentScale
+            height: parent.height / gameHubContentScale
+
+            transformOrigin: Item.TopLeft
+            scale: gameHubContentScale
             sourceComponent: displaySettingsDialogComponent
         }
     }
@@ -315,13 +543,21 @@ Item {
         anchors.top: parent.top
         anchors.horizontalCenter: parent.horizontalCenter
         opacity: 0.0
-        height: 600
-        width: 1200
+        height: Math.round(600 * root.gameHubOverlayScale)
+        width: Math.round(1200 * root.gameHubOverlayScale)
         visible: opacity && !useSeparateStreamSettingsWindows
         color: Material.background
         Loader {
-            anchors.fill: parent
             id: colorMappingSettingsLoader
+
+            readonly property real gameHubContentScale:
+                root.gameHubOverlayScale
+
+            width: parent.width / gameHubContentScale
+            height: parent.height / gameHubContentScale
+
+            transformOrigin: Item.TopLeft
+            scale: gameHubContentScale
             sourceComponent: placeboColorMappingDialogComponent
         }
     }
@@ -333,25 +569,45 @@ Item {
         flags: Qt.Dialog | Qt.FramelessWindowHint
         color: Material.background
         modality: Qt.NonModal
-        x: Math.round(root.mapToGlobal(0, 0).x)
-        y: Math.round(root.mapToGlobal(0, 0).y)
-        width: Math.round(root.width)
-        height: separateDisplaySettingsLoader.item ? Math.min(Math.round(root.height), Math.round(separateDisplaySettingsLoader.item.gridHeight + 140)) : 500
-        onVisibleChanged: if (visible) requestActivate()
+        x: Math.round(Chiaki.window.x + (Chiaki.window.width - width) / 2)
+        y: Math.round(Chiaki.window.y)
+        width: displaySettingsRect.width
+        height: displaySettingsRect.height
+        onVisibleChanged: {
+            if (visible)
+                Qt.callLater(root.focusSeparateStreamSettingsWindow);
+        }
+
+        onClosing: function(event) {
+            if (root.managedStreamSettingsActive) {
+                event.accepted = false;
+                root.closeDialog();
+            }
+        }
 
         Shortcut {
             sequence: "Ctrl+O"
+            autoRepeat: !root.managedStreamSettingsActive
             onActivated: root.closeDialog()
         }
 
         Shortcut {
             sequence: StandardKey.Cancel
+            enabled: !root.managedStreamSettingsActive
             onActivated: root.closeDialog()
         }
 
         Loader {
-            anchors.fill: parent
             id: separateDisplaySettingsLoader
+
+            readonly property real gameHubContentScale:
+                root.gameHubOverlayScale
+
+            width: parent.width / gameHubContentScale
+            height: parent.height / gameHubContentScale
+
+            transformOrigin: Item.TopLeft
+            scale: gameHubContentScale
             sourceComponent: displaySettingsDialogComponent
         }
     }
@@ -363,25 +619,45 @@ Item {
         flags: Qt.Dialog | Qt.FramelessWindowHint
         color: Material.background
         modality: Qt.NonModal
-        x: Math.round(root.mapToGlobal(0, 0).x)
-        y: Math.round(root.mapToGlobal(0, 0).y)
-        width: Math.round(root.width)
-        height: Math.min(Math.round(root.height), 650)
-        onVisibleChanged: if (visible) requestActivate()
+        x: Math.round(Chiaki.window.x + (Chiaki.window.width - width) / 2)
+        y: Math.round(Chiaki.window.y)
+        width: placeboSettingsRect.width
+        height: placeboSettingsRect.height
+        onVisibleChanged: {
+            if (visible)
+                Qt.callLater(root.focusSeparateStreamSettingsWindow);
+        }
+
+        onClosing: function(event) {
+            if (root.managedStreamSettingsActive) {
+                event.accepted = false;
+                root.closeDialog();
+            }
+        }
 
         Shortcut {
             sequence: "Ctrl+O"
+            autoRepeat: !root.managedStreamSettingsActive
             onActivated: root.closeDialog()
         }
 
         Shortcut {
             sequence: StandardKey.Cancel
+            enabled: !root.managedStreamSettingsActive
             onActivated: root.closeDialog()
         }
 
         Loader {
-            anchors.fill: parent
             id: separatePlaceboSettingsLoader
+
+            readonly property real gameHubContentScale:
+                root.gameHubOverlayScale
+
+            width: parent.width / gameHubContentScale
+            height: parent.height / gameHubContentScale
+
+            transformOrigin: Item.TopLeft
+            scale: gameHubContentScale
             sourceComponent: placeboSettingsDialogComponent
         }
     }
@@ -393,25 +669,45 @@ Item {
         flags: Qt.Dialog | Qt.FramelessWindowHint
         color: Material.background
         modality: Qt.NonModal
-        x: Math.round(root.mapToGlobal(0, 0).x)
-        y: Math.round(root.mapToGlobal(0, 0).y)
-        width: Math.round(root.width)
-        height: Math.min(Math.round(root.height), 600)
-        onVisibleChanged: if (visible) requestActivate()
+        x: Math.round(Chiaki.window.x + (Chiaki.window.width - width) / 2)
+        y: Math.round(Chiaki.window.y)
+        width: colorMappingSettingsRect.width
+        height: colorMappingSettingsRect.height
+        onVisibleChanged: {
+            if (visible)
+                Qt.callLater(root.focusSeparateStreamSettingsWindow);
+        }
+
+        onClosing: function(event) {
+            if (root.managedStreamSettingsActive) {
+                event.accepted = false;
+                root.closeDialog();
+            }
+        }
 
         Shortcut {
             sequence: "Ctrl+O"
+            autoRepeat: !root.managedStreamSettingsActive
             onActivated: root.closeDialog()
         }
 
         Shortcut {
             sequence: StandardKey.Cancel
+            enabled: !root.managedStreamSettingsActive
             onActivated: root.closeDialog()
         }
 
         Loader {
-            anchors.fill: parent
             id: separateColorMappingSettingsLoader
+
+            readonly property real gameHubContentScale:
+                root.gameHubOverlayScale
+
+            width: parent.width / gameHubContentScale
+            height: parent.height / gameHubContentScale
+
+            transformOrigin: Item.TopLeft
+            scale: gameHubContentScale
             sourceComponent: placeboColorMappingDialogComponent
         }
     }
@@ -451,6 +747,207 @@ Item {
         Timer {
             id: errorHideTimer
             interval: 2000
+        }
+    }
+
+    Window {
+        id: rendererFallbackWindow
+
+        property bool pending: false
+        property bool inputHeld: false
+        property string reason: ""
+
+        readonly property real uiScale: root.gameHubOverlayScale
+        readonly property int contentMargin: Math.round(24 * uiScale)
+
+        transientParent: Chiaki.window
+        flags: Qt.Dialog | Qt.FramelessWindowHint
+        modality: Qt.NonModal
+
+        color: "#101825"
+        title: qsTr("GameHub - Mode de compatibilité")
+
+        width: Math.min(
+            Math.max(1, Chiaki.window.width - 32),
+            Math.round(640 * uiScale))
+
+        height: Math.min(
+            Math.max(1, Chiaki.window.height - 32),
+            Math.round(320 * uiScale))
+
+        x: Math.round(
+            Chiaki.window.x + (Chiaki.window.width - width) / 2)
+
+        y: Math.round(
+            Chiaki.window.y + (Chiaki.window.height - height) / 2)
+
+        visible: pending &&
+                 Chiaki.window.visible &&
+                 !!Chiaki.session &&
+                 Chiaki.session.connected
+
+        function dismiss() {
+            const restoreFocus = visible &&
+                Chiaki.window.visible && !!Chiaki.session;
+
+            pending = false;
+
+            if (restoreFocus)
+                Chiaki.window.requestActivate();
+        }
+
+        onVisibleChanged: {
+            if (visible && !inputHeld) {
+                inputHeld = true;
+                Chiaki.window.grabInput();
+
+                Qt.callLater(function() {
+                    if (rendererFallbackWindow.visible) {
+                        rendererFallbackWindow.raise();
+                        rendererFallbackWindow.requestActivate();
+                        fallbackOkButton.forceActiveFocus(
+                            Qt.TabFocusReason);
+                    }
+                });
+            } else if (!visible && inputHeld) {
+                inputHeld = false;
+                pending = false;
+                Chiaki.window.releaseInput();
+            }
+        }
+
+        onClosing: function(closeEvent) {
+            closeEvent.accepted = false;
+            dismiss();
+        }
+
+        Shortcut {
+            sequence: StandardKey.Cancel
+            enabled: rendererFallbackWindow.visible
+            onActivated: rendererFallbackWindow.dismiss()
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            color: "#101825"
+            border.width: 1
+            border.color: "#344456"
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: rendererFallbackWindow.contentMargin
+            spacing: Math.round(12 * rendererFallbackWindow.uiScale)
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Rectangle {
+                    Layout.preferredWidth: 3
+                    Layout.preferredHeight:
+                        Math.round(24 * rendererFallbackWindow.uiScale)
+                    radius: 2
+                    color: "#22d3ee"
+                }
+
+                Label {
+                    text: "GAMEHUB"
+                    color: "#22d3ee"
+                    font.bold: true
+                    font.letterSpacing: 2
+                    font.pixelSize:
+                        Math.round(20 * rendererFallbackWindow.uiScale)
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Mode de compatibilité graphique")
+                color: "#f1f5f9"
+                font.bold: true
+                font.pixelSize:
+                    Math.round(22 * rendererFallbackWindow.uiScale)
+                wrapMode: Text.WordWrap
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Vulkan est indisponible. GameHub utilise OpenGL pour poursuivre le streaming.")
+                textFormat: Text.PlainText
+                color: "#cbd5e1"
+                font.pixelSize:
+                    Math.round(16 * rendererFallbackWindow.uiScale)
+                wrapMode: Text.WordWrap
+            }
+
+            ScrollView {
+                id: fallbackReasonScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+
+                Label {
+                    width: fallbackReasonScroll.availableWidth
+
+                    text: qsTr("Raison : %1").arg(
+                        rendererFallbackWindow.reason)
+
+                    textFormat: Text.PlainText
+                    color: "#94a3b8"
+                    font.pixelSize:
+                        Math.round(14 * rendererFallbackWindow.uiScale)
+                    wrapMode: Text.Wrap
+                }
+            }
+
+            Button {
+                id: fallbackOkButton
+
+                Layout.alignment: Qt.AlignRight
+                Layout.preferredWidth:
+                    Math.round(160 * rendererFallbackWindow.uiScale)
+
+                Layout.preferredHeight:
+                    Math.round(44 * rendererFallbackWindow.uiScale)
+
+                text: qsTr("Continuer")
+
+                contentItem: Text {
+                    text: fallbackOkButton.text
+                    color: "#f1f5f9"
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    font.bold: true
+                    font.pixelSize:
+                        Math.round(16 * rendererFallbackWindow.uiScale)
+                }
+
+                background: Rectangle {
+                    radius: 8
+
+                    color: fallbackOkButton.activeFocus
+                        ? "#163747" : "#1a2636"
+
+                    border.width: fallbackOkButton.activeFocus ? 2 : 1
+
+                    border.color: fallbackOkButton.activeFocus
+                        ? "#22d3ee" : "#344456"
+                }
+
+                onClicked: rendererFallbackWindow.dismiss()
+
+                Keys.onReturnPressed: function(event) {
+                    if (!event.isAutoRepeat)
+                        rendererFallbackWindow.dismiss();
+                }
+
+                Keys.onEnterPressed: function(event) {
+                    if (!event.isAutoRepeat)
+                        rendererFallbackWindow.dismiss();
+                }
+            }
         }
     }
 

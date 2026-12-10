@@ -1,3 +1,4 @@
+#include <chiaki/ffmpegdecoder.h>
 #include <QPointer>
 #include <QCoreApplication>
 #include <QEvent>
@@ -495,6 +496,33 @@ QmlBackend::~QmlBackend()
     psn_connection_thread.wait();
 }
 
+bool QmlBackend::managedSessionRetiring() const
+{
+    return !managed_retiring_session.isNull() ||
+        (managed_stream && !managed_controllers_active &&
+         ControllerManager::GetInstance()->HasLiveControllers());
+}
+
+void QmlBackend::releaseManagedControllers()
+{
+    if (!managed_stream || !managed_controllers_active)
+        return;
+
+    // Prevent hotplug notifications from reacquiring devices while idle.
+    managed_controllers_active = false;
+    if (controller_mapping_controller || controller_mapping_in_progress) {
+        controller_mapping_controller = nullptr;
+        controllerMappingQuit();
+    }
+    creatingControllerMapping(false);
+    const auto retired = controllers;
+    controllers.clear();
+    for (auto *controller : retired)
+        controller->deleteLater();
+    if (!retired.isEmpty())
+        emit controllersChanged();
+}
+
 void QmlBackend::teardownSession()
 {
     if (!session)
@@ -525,6 +553,7 @@ void QmlBackend::teardownSession()
     if (managed_stream) {
         QCoreApplication::removePostedEvents(managed_frame_context, QEvent::MetaCall);
         managed_retiring_session = session;
+        releaseManagedControllers();
     }
     // 3) Safe now: schedule the deferred delete and drop the member.
     session->deleteLater();
@@ -1013,7 +1042,50 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         logged_hw_transfer_formats.clear();
         logged_hw_transfer_failures.clear();
     }
-    QStringList availableDecoders = settings_qml->availableDecoders();
+    const bool use_opengl_renderer =
+        window && window->runtimeRendererBackend()
+            == static_cast<int>(RenderBackend::OpenGL);
+
+    // Le codec doit suivre le backend effectif, meme lors
+    // d'un repli Vulkan -> OpenGL non persistant.
+    if (use_opengl_renderer &&
+            session_info.video_profile.codec == CHIAKI_CODEC_H265_HDR)
+    {
+        session_info.video_profile.codec = CHIAKI_CODEC_H265;
+        qCInfo(chiakiGui) << "OpenGL: using HEVC SDR for this session";
+    }
+
+    const ChiakiCodec effective_codec =
+        chiaki_target_is_ps5(session_info.target)
+            ? session_info.video_profile.codec
+            : CHIAKI_CODEC_H264;
+
+    const bool software_requested =
+        session_info.hw_decoder.isEmpty() ||
+        session_info.hw_decoder == "none";
+
+    if (software_requested)
+    {
+        session_info.hw_decoder.clear();
+        session_info.hw_device_ctx = nullptr;
+    }
+
+    QStringList availableDecoders;
+
+    for (const QString &name : settings_qml->availableDecoders())
+    {
+        if (name == "none" || name == "auto" ||
+            chiaki_ffmpeg_decoder_supports_hw_device(
+                effective_codec, name.toUtf8().constData()))
+        {
+            availableDecoders.append(name);
+        }
+        else
+        {
+            qCInfo(chiakiGui)
+                << "Skipping incompatible hardware decoder:" << name;
+        }
+    }
     if (!session_info.hw_decoder.isEmpty()
         && session_info.hw_decoder != "auto"
         && session_info.hw_decoder != "none"
@@ -1022,8 +1094,9 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
                           << "is not currently available, falling back to auto";
         session_info.hw_decoder = "auto";
     }
-    bool use_opengl_renderer = window && window->runtimeRendererBackend() == static_cast<int>(RenderBackend::OpenGL);
-    bool prefer_cuda = window && window->nvidiaCard() && availableDecoders.contains("cuda");
+    // CUDA runtime availability is already checked by QmlSettings.
+    // Do not depend on GPU identification from the Vulkan renderer.
+    const bool prefer_cuda = availableDecoders.contains("cuda");
     auto fallbackVulkanDecoderForOpenGL = [&]() {
         if (!use_opengl_renderer || session_info.hw_decoder != "vulkan")
             return;
@@ -1149,9 +1222,33 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             qCInfo(chiakiGui) << "Falling back to software decoder";
     }
 
+    // Keep the existing primary decoder selection.
+    // Additional candidates are attempted only during decoder init.
+    session_info.hardware_decoder_fallbacks.clear();
+
+    if (!software_requested)
+    {
+        for (const QString &name : availableDecoders)
+        {
+            if (name == "none" || name == "auto" ||
+                name == "vulkan" ||
+                name == session_info.hw_decoder)
+                continue;
+
+            if (!session_info.hardware_decoder_fallbacks.contains(name))
+                session_info.hardware_decoder_fallbacks.append(name);
+        }
+    }
+
+    if (managed_stream) {
+        managed_controllers_active = true;
+        // Apply existing mappings before the session acquires its own references.
+        updateControllers();
+    }
     try {
         session = new StreamSession(session_info, this);
     } catch (const Exception &e) {
+        releaseManagedControllers();
         emit error(tr("Stream failed"), tr("Failed to initialize Stream Session: %1").arg(e.what()));
         return;
     }
@@ -2022,6 +2119,8 @@ void QmlBackend::updateStreamShortcut()
 
 void QmlBackend::updateControllers()
 {
+    if (managed_stream && !managed_controllers_active)
+        return;
     bool changed = false;
     QMap<QString,QString> controller_mappings = settings->GetControllerMappings();
     for (auto it = controllers.begin(); it != controllers.end();) {
@@ -2524,7 +2623,9 @@ void QmlBackend::prepareStartupPresentation(bool present_warmup)
 
 void QmlBackend::applyStartupWindowSizing()
 {
-    if (!window)
+    // Managed streaming uses the selected display geometry, not the video profile
+    // dimensions or geometry saved by standalone Chiaki.
+    if (!window || managed_stream)
         return;
 
     const auto &connect_info = session_info;

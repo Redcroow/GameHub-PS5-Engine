@@ -37,8 +37,10 @@ DialogView {
         LinearLight
     }
     id: dialog
-    title: qsTr("Color Mapping Settings")
-    header: qsTr("* Defaults in () to right of value or marked with (Default)")
+
+    gameHubStyle: true
+    title: qsTr("MAPPAGE DES COULEURS")
+    header: qsTr("Onglets : L1 / LB = précédent · R1 / RB = suivant\nClavier : Page Up / Page Down · Valeurs par défaut entre parenthèses")
     buttonVisible: false
     Keys.onPressed: (event) => {
         if (event.modifiers)
@@ -58,6 +60,12 @@ DialogView {
     Item {
         TabBar {
             id: bar
+
+            spacing: 4
+
+            background: Rectangle {
+                color: "transparent"
+            }
             anchors {
                 top: parent.top
                 left: parent.left
@@ -65,28 +73,28 @@ DialogView {
                 topMargin: 5
             }
 
-            TabButton {
-                text: qsTr("Gamut Mapping 1")
+            C.GameHubSettingsTab {
+                text: qsTr("Gamut 1")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Gamut Mapping 2")
+            C.GameHubSettingsTab {
+                text: qsTr("Gamut 2")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Tone-mapping 1")
+            C.GameHubSettingsTab {
+                text: qsTr("Tonalité 1")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Tone-mapping 2")
+            C.GameHubSettingsTab {
+                text: qsTr("Tonalité 2")
                 focusPolicy: Qt.NoFocus
             }
 
-           TabButton {
-                text: qsTr("Tone-mapping 3")
+           C.GameHubSettingsTab {
+                text: qsTr("Tonalité 3")
                 focusPolicy: Qt.NoFocus
             }
         }
@@ -111,15 +119,15 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Gamut Mapping Function:")
+                        text: qsTr("Fonction de mappage du gamut :")
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
                         firstInFocusChain: true
                         model: [qsTr("Clip"), qsTr("Perceptual"), qsTr("Soft Clip"), qsTr("Relative"), qsTr("Saturation"), qsTr("Absolute"), qsTr("Desaturate"), qsTr("Darken"), qsTr("Highlight"), qsTr("Linear")]
                         currentIndex: Chiaki.settings.placeboGamutMappingFunction
@@ -133,12 +141,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Perceptual Deadzone:")
+                        text: qsTr("Zone morte perceptuelle :")
                         visible: Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.Perceptual
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -164,12 +172,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Perceptual Strength:")
+                        text: qsTr("Intensité perceptuelle :")
                         visible: Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.Perceptual
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -196,12 +204,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Colorimetric Gamma:")
+                        text: qsTr("Gamma colorimétrique :")
                         visible: Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.Relative || Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.Absolute || Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.Darken
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 10.00
                         stepSize: 0.01
@@ -227,12 +235,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Soft Clip Knee:")
+                        text: qsTr("Seuil de transition Soft Clip :")
                         visible: Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.Perceptual || Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.SoftClip
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -258,12 +266,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Soft Clip Desaturation:")
+                        text: qsTr("Désaturation Soft Clip :")
                         visible: Chiaki.settings.placeboGamutMappingFunction == PlaceboColorMappingDialog.GamutMappingFunction.SoftClip
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -299,15 +307,15 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("LUT 3D Size I:")
+                        text: qsTr("Taille LUT 3D I :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0
                         to: 1024
                         stepSize: 1
@@ -331,11 +339,11 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("LUT 3D Size C:")
+                        text: qsTr("Taille LUT 3D C :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0
                         to: 1024
                         stepSize: 1
@@ -359,11 +367,11 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("LUT 3D Size h:")
+                        text: qsTr("Taille LUT 3D h :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0
                         to: 1024
                         stepSize: 1
@@ -387,34 +395,34 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("LUT 3D Tricubic Enabled:")
+                        text: qsTr("Interpolation tricubique :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Enable Tricubic Interpolation for 3DLUTs")
+                        text: qsTr("Activer pour les LUT 3D")
                         checked: Chiaki.settings.placeboGamutMappingLut3dTricubicEnabled
                         onToggled: Chiaki.settings.placeboGamutMappingLut3dTricubicEnabled = checked
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Unchecked)")
+                        text: qsTr("(Décoché)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Gamut Expansion Enabled:")
+                        text: qsTr("Extension du gamut :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Enable Gamut Expansion")
+                        text: qsTr("Activer l'extension")
                         checked: Chiaki.settings.placeboGamutMappingGamutExpansionEnabled
                         onToggled: Chiaki.settings.placeboGamutMappingGamutExpansionEnabled = checked
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Unchecked)")
+                        text: qsTr("(Décoché)")
                     }
                 }
             }
@@ -429,15 +437,15 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Tone-mapping Function:")
+                        text: qsTr("Fonction de mappage tonal :")
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
                         firstInFocusChain: true
                         model: [qsTr("Clip"), qsTr("Spline"), qsTr("St2094-40"), qsTr("St-2094-10"), qsTr("Bt2390"), qsTr("Bt2446a"), qsTr("Reinhard"), qsTr("Mobius"), qsTr("Hable"), qsTr("Gamma"), qsTr("Linear"), qsTr("Linear Light")]
                         currentIndex: Chiaki.settings.placeboToneMappingFunction
@@ -451,13 +459,13 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Knee Adaptation:")
+                        text: qsTr("Adaptation du seuil :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Spline || Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.St209440 || Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.St209410
                     }
 
-                    C.Slider {
+                    C.GameHubSettingsSlider {
                         id: kneeadaptation
-                        Layout.preferredWidth: 250
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -483,12 +491,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Knee Minimum:")
+                        text: qsTr("Seuil minimal :")
                         visible: kneeadaptation.visible
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 0.50
                         stepSize: 0.01
@@ -514,12 +522,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Knee Maximum:")
+                        text: qsTr("Seuil maximal :")
                         visible: kneeadaptation.visible
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.50
                         to: 1.00
                         stepSize: 0.01
@@ -545,11 +553,11 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Knee Default:")
+                        text: qsTr("Seuil par défaut :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -573,12 +581,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Knee Offset:")
+                        text: qsTr("Décalage du seuil :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Bt2390
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.50
                         to: 2.00
                         stepSize: 0.01
@@ -614,16 +622,16 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 100
+                    columnSpacing: Math.min(100, Math.max(16, Math.floor((dialog.width - 800) / 2)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Slope Tuning:")
+                        text: qsTr("Ajustement de la pente :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Spline
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 10.0
                         stepSize: 0.1
@@ -650,12 +658,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Slope Offset:")
+                        text: qsTr("Décalage de la pente :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Spline
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -681,12 +689,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Spline Contrast:")
+                        text: qsTr("Contraste Spline :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Spline
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.50
                         stepSize: 0.01
@@ -712,12 +720,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Reinhard Contrast:")
+                        text: qsTr("Contraste Reinhard :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Reinhard
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -743,12 +751,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Linear Knee:")
+                        text: qsTr("Seuil linéaire :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Mobius || Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Gamma
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -774,12 +782,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Exposure:")
+                        text: qsTr("Exposition :")
                         visible: Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.Linear || Chiaki.settings.placeboToneMappingFunction == PlaceboColorMappingDialog.ToneMappingFunction.LinearLight
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 10.0
                         stepSize: 0.1
@@ -815,49 +823,49 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                    Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Inverse Tone-mapping Enabled:")
+                        text: qsTr("Mappage tonal inverse :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Enable Inverse Tone-mapping")
+                        text: qsTr("Activer le mappage inverse")
                         checked: Chiaki.settings.placeboToneMappingInverseToneMappingEnabled
                         onToggled: Chiaki.settings.placeboToneMappingInverseToneMappingEnabled = checked
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Unchecked)")
+                        text: qsTr("(Décoché)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Tone-mapping Metadata:")
+                        text: qsTr("Métadonnées HDR :")
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
                         firstInFocusChain: true
-                        model: [qsTr("Any"), qsTr("None"), qsTr("HDR10"), qsTr("HDR10 Plus"), qsTr("Cie_y")]
+                        model: [qsTr("Toutes"), qsTr("Aucune"), qsTr("HDR10"), qsTr("HDR10 Plus"), qsTr("Cie_y")]
                         currentIndex: Chiaki.settings.placeboToneMappingMetadata
                         onActivated: index => Chiaki.settings.placeboToneMappingMetadata = index
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Any)")
+                        text: qsTr("(Toutes)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Tone LUT Size:")
+                        text: qsTr("Taille de la LUT tonale :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0
                         to: 4096
                         stepSize: 1
@@ -881,11 +889,11 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Contrast Recovery:")
+                        text: qsTr("Récupération du contraste :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 2.00
                         stepSize: 0.01
@@ -909,11 +917,11 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Contrast Smoothness:")
+                        text: qsTr("Lissage du contraste :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 1.0
                         to: 32.0
                         stepSize: 0.1

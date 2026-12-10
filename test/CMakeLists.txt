@@ -39,6 +39,11 @@ target_link_libraries(chiaki-unit chiaki-lib munit)
 
 if(CHIAKI_ENABLE_FFMPEG_DECODER)
 	target_link_libraries(chiaki-unit FFMPEG::avcodec FFMPEG::avutil)
+
+    add_executable(gamehub-ffmpeg-fallback-test gamehub_ffmpeg_fallback_test.c)
+    target_link_libraries(gamehub-ffmpeg-fallback-test PRIVATE
+        chiaki-lib FFMPEG::avcodec FFMPEG::avutil)
+    add_test(NAME gamehub-ffmpeg-fallback COMMAND gamehub-ffmpeg-fallback-test)
 endif()
 
 

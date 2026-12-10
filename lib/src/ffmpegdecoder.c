@@ -3,6 +3,7 @@
 #include <chiaki/time.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/hwcontext.h>
 #include <math.h>
 
 static enum AVCodecID chiaki_codec_av_codec_id(ChiakiCodec codec)
@@ -23,6 +24,42 @@ static double chiaki_ffmpeg_decoder_default_frame_duration_us(unsigned int max_f
 	if(fps <= 0.0)
 		fps = 60.0;
 	return 1000000.0 / fps;
+}
+
+CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_supports_hw_device(
+        ChiakiCodec codec, const char *hw_decoder_name)
+{
+    if(!hw_decoder_name || !*hw_decoder_name)
+        return false;
+
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 10, 100)
+    avcodec_register_all();
+#endif
+
+    enum AVHWDeviceType type =
+        av_hwdevice_find_type_by_name(hw_decoder_name);
+
+    if(type == AV_HWDEVICE_TYPE_NONE)
+        return false;
+
+    const AVCodec *av_codec =
+        avcodec_find_decoder(chiaki_codec_av_codec_id(codec));
+
+    if(!av_codec)
+        return false;
+
+    for(int i = 0;; i++)
+    {
+        const AVCodecHWConfig *config =
+            avcodec_get_hw_config(av_codec, i);
+
+        if(!config)
+            return false;
+
+        if((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)
+                && config->device_type == type)
+            return true;
+    }
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *decoder, ChiakiLog *log,
@@ -47,8 +84,21 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 	decoder->synthetic_last_sample_time_us = 0;
 	decoder->synthetic_candidate_count = 0;
 
-	decoder->hw_device_ctx = hw_device_ctx ? av_buffer_ref(hw_device_ctx) : NULL;
+	decoder->codec_context = NULL;
+    decoder->hw_device_ctx = hw_device_ctx ? av_buffer_ref(hw_device_ctx) : NULL;
+
+    if(hw_device_ctx && !decoder->hw_device_ctx)
+    {
+        CHIAKI_LOGE(log, "Failed to retain hardware device context");
+        goto error_mutex;
+    }
 	decoder->hw_pix_fmt = AV_PIX_FMT_NONE;
+
+    if(hw_device_ctx && (!hw_decoder_name || !*hw_decoder_name))
+    {
+        CHIAKI_LOGE(log, "Hardware context supplied without a hardware decoder");
+        goto error_mutex;
+    }
 
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(58, 10, 100)
 	avcodec_register_all();
@@ -83,7 +133,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 			const AVCodecHWConfig *config = avcodec_get_hw_config(decoder->av_codec, i);
 			if(!config)
 			{
-				CHIAKI_LOGE(log, "avcodec_get_hw_config failed");
+				CHIAKI_LOGE(log, "Hardware decoder %s is incompatible with codec %s", hw_decoder_name, chiaki_codec_name(codec));
 				goto error_codec_context;
 			}
 			if(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX && config->device_type == type)
@@ -93,12 +143,27 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 			}
 		}
 
+        if(decoder->hw_device_ctx &&
+                (!decoder->hw_device_ctx->data ||
+                 decoder->hw_device_ctx->size < sizeof(AVHWDeviceContext) ||
+                 ((const AVHWDeviceContext *)decoder->hw_device_ctx->data)->type != type))
+        {
+            CHIAKI_LOGE(log, "Hardware context type does not match decoder %s", hw_decoder_name);
+            goto error_codec_context;
+        }
+
 		if(!decoder->hw_device_ctx && av_hwdevice_ctx_create(&decoder->hw_device_ctx, type, NULL, NULL, 0) < 0)
 		{
 			CHIAKI_LOGE(log, "Failed to create hwdevice context");
 			goto error_codec_context;
 		}
 		decoder->codec_context->hw_device_ctx = av_buffer_ref(decoder->hw_device_ctx);
+
+        if(!decoder->codec_context->hw_device_ctx)
+        {
+            CHIAKI_LOGE(log, "Failed to retain codec hardware device context");
+            goto error_codec_context;
+        }
 		CHIAKI_LOGI(log, "Using hardware decoder \"%s\" with pix_fmt=%s", hw_decoder_name, av_get_pix_fmt_name(decoder->hw_pix_fmt));
 	}
 
@@ -114,13 +179,52 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 	chiaki_mutex_unlock(&decoder->mutex);
 	return CHIAKI_ERR_SUCCESS;
 error_codec_context:
-	if(decoder->hw_device_ctx)
-		av_buffer_unref(&decoder->hw_device_ctx);
-	avcodec_free_context(&decoder->codec_context);
 error_mutex:
+	avcodec_free_context(&decoder->codec_context);
+	if(decoder->hw_device_ctx)
+	{
+		av_buffer_unref(&decoder->hw_device_ctx);
+	}
 	chiaki_mutex_unlock(&decoder->mutex);
 	chiaki_mutex_fini(&decoder->mutex);
 	return CHIAKI_ERR_UNKNOWN;
+}
+
+CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init_candidates(
+    ChiakiFfmpegDecoder *decoder, ChiakiLog *log, ChiakiCodec codec,
+    unsigned int max_fps, const ChiakiFfmpegDecoderCandidate *candidates,
+    size_t candidate_count, ChiakiFfmpegFrameAvailable frame_available_cb,
+    void *frame_available_cb_user)
+{
+    for(size_t i = 0; i < candidate_count; i++)
+    {
+        const ChiakiFfmpegDecoderCandidate *candidate = &candidates[i];
+        if(!candidate->name || !*candidate->name)
+            continue;
+        if(!chiaki_ffmpeg_decoder_supports_hw_device(codec, candidate->name))
+        {
+            CHIAKI_LOGW(log, "Skipping incompatible hardware decoder %s", candidate->name);
+            continue;
+        }
+        ChiakiErrorCode err = chiaki_ffmpeg_decoder_init(
+            decoder, log, codec, max_fps, candidate->name,
+            candidate->device_ctx, frame_available_cb, frame_available_cb_user);
+        if(err == CHIAKI_ERR_SUCCESS)
+        {
+            CHIAKI_LOGI(log, "Selected video decoder: %s", candidate->name);
+            return err;
+        }
+        CHIAKI_LOGW(log, "Video decoder initialization failed: %s; trying next candidate", candidate->name);
+    }
+
+    ChiakiErrorCode err = chiaki_ffmpeg_decoder_init(
+        decoder, log, codec, max_fps, NULL, NULL,
+        frame_available_cb, frame_available_cb_user);
+    if(err == CHIAKI_ERR_SUCCESS)
+        CHIAKI_LOGI(log, "Selected video decoder: software");
+    else
+        CHIAKI_LOGE(log, "Software video decoder initialization failed");
+    return err;
 }
 
 CHIAKI_EXPORT void chiaki_ffmpeg_decoder_fini(ChiakiFfmpegDecoder *decoder)

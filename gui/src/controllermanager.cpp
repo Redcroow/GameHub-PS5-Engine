@@ -208,7 +208,7 @@ void ControllerManager::UpdateAvailableControllers()
 			continue;
 
 		// We'll try to identify pads with Motion Control
-		SDL_JoystickGUID guid = SDL_JoystickGetGUID(SDL_JoystickOpen(i));
+		SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(i);
 		char guid_str[256];
 		SDL_JoystickGetGUIDString(guid, guid_str, sizeof(guid_str));
 
@@ -346,14 +346,27 @@ QSet<int> ControllerManager::GetAvailableControllers()
 #endif
 }
 
+bool ControllerManager::HasLiveControllers() const
+{
+	// Includes objects awaiting deleteLater after their last reference is released.
+	return !findChildren<Controller *>(QString(), Qt::FindDirectChildrenOnly).isEmpty();
+}
+
 Controller *ControllerManager::OpenController(int device_id)
 {
 	Controller *controller = open_controllers.value(device_id);
 	if(!controller)
 	{
 		controller = new Controller(device_id, this);
+		if(!controller->IsConnected())
+		{
+			delete controller;
+			return nullptr;
+		}
 		open_controllers[device_id] = controller;
 	}
+	else if(!controller->IsConnected())
+		return nullptr;
 	controller->Ref();
 	return controller;
 }
@@ -382,6 +395,8 @@ Controller::Controller(int device_id, ControllerManager *manager)
 		if(SDL_JoystickGetDeviceInstanceID(i) == device_id)
 		{
 			controller = SDL_GameControllerOpen(i);
+			if(!controller)
+				break;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
 			if(SDL_GameControllerHasSensor(controller, SDL_SENSOR_ACCEL))
 				SDL_GameControllerSetSensorEnabled(controller, SDL_SENSOR_ACCEL, SDL_TRUE);

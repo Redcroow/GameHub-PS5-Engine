@@ -11,9 +11,11 @@ import "controls" as C
 
 DialogView {
     id: dialog
+
+    gameHubStyle: true
     property string options_url: ""
-    title: qsTr("Placebo Renderer Settings")
-    header: qsTr("* Defaults in () to right of value or marked with (Default)")
+    title: qsTr("PARAMÈTRES LIBPLACEBO")
+    header: qsTr("Onglets : L1 / LB = précédent · R1 / RB = suivant\nClavier : Page Up / Page Down · Valeurs par défaut entre parenthèses")
     buttonVisible: false
     Keys.onPressed: (event) => {
         if (event.modifiers)
@@ -33,6 +35,12 @@ DialogView {
     Item {
         TabBar {
             id: bar
+
+            spacing: 4
+
+            background: Rectangle {
+                color: "transparent"
+            }
             anchors {
                 top: parent.top
                 left: parent.left
@@ -40,43 +48,43 @@ DialogView {
                 topMargin: 5
             }
 
-            TabButton {
-                text: qsTr("Config")
+            C.GameHubSettingsTab {
+                text: qsTr("Configuration")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Scaling")
+            C.GameHubSettingsTab {
+                text: qsTr("Mise à l'échelle")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Deinterlace")
+            C.GameHubSettingsTab {
+                text: qsTr("Désentrelacement")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Debanding")
+            C.GameHubSettingsTab {
+                text: qsTr("Anti-bandes")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Sigmoidization")
+            C.GameHubSettingsTab {
+                text: qsTr("Sigmoïde")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Color")
+            C.GameHubSettingsTab {
+                text: qsTr("Couleurs")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Peak Detection")
+            C.GameHubSettingsTab {
+                text: qsTr("Pics lumineux")
                 focusPolicy: Qt.NoFocus
             }
 
-            TabButton {
-                text: qsTr("Color Mapping")
+            C.GameHubSettingsTab {
+                text: qsTr("Mappage")
                 focusPolicy: Qt.NoFocus
             }
         }
@@ -101,10 +109,10 @@ DialogView {
                     }
                     columns: 2
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
-                        text: qsTr("Libplacebo Renderer Options Details")
+                        text: qsTr("Documentation du moteur Libplacebo")
                         visible: !options_url
                     }
 
@@ -112,7 +120,7 @@ DialogView {
                         id: openwebpage
                         firstInFocusChain: visible
                         lastInFocusChain: visible
-                        text: qsTr("Open Documentation")
+                        text: qsTr("Ouvrir la documentation")
                         onClicked: {
                             options_url = Chiaki.openPlaceboOptionsLink()
                         }
@@ -120,7 +128,7 @@ DialogView {
                     }
 
                     Label {
-                        text: qsTr("Open Documentation in Web Browser with copied URL")
+                        text: qsTr("Ouvrir la documentation avec le lien copié")
                         visible: options_url
                     }
 
@@ -129,14 +137,14 @@ DialogView {
                         echoMode: Chiaki.settings.streamerMode ? TextInput.Password : TextInput.Normal
                         text: options_url
                         visible: false
-                        Layout.preferredWidth: 400
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
                     }
 
                     C.Button {
                         id: copyUrl
                         firstInFocusChain: visible
                         lastInFocusChain: visible
-                        text: qsTr("Click to Re-Copy URL")
+                        text: qsTr("Copier à nouveau le lien")
                         onClicked: {
                             openurl.selectAll()
                             openurl.copy()
@@ -156,17 +164,17 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Upscaler:")
+                        text: qsTr("Agrandissement :")
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
                         firstInFocusChain: true
-                        model: [qsTr("Custom"), qsTr("Nearest"), qsTr("Bilinear"), qsTr("Oversample"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Lanczos"), qsTr("EwaLanczos"), qsTr("EwaLanczosSharp"), qsTr("EwaLanczosSharpest"), qsTr("FSR"), qsTr("FSRCNNX x2 8-0-4-1"), qsTr("FSRCNNX x2 16-0-4-1")]
+                        model: [qsTr("Personnalisé"), qsTr("Nearest"), qsTr("Bilinear"), qsTr("Oversample"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Lanczos"), qsTr("EwaLanczos"), qsTr("EwaLanczosSharp"), qsTr("EwaLanczosSharpest"), qsTr("FSR"), qsTr("FSRCNNX x2 8-0-4-1"), qsTr("FSRCNNX x2 16-0-4-1")]
                         currentIndex: Chiaki.settings.placeboUpscaler
                         onActivated: index => Chiaki.settings.placeboUpscaler = index
                     }
@@ -178,31 +186,31 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Plane Upscaler:")
+                        text: qsTr("Agrandissement des plans :")
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        firstInFocusChain: true
-                        model: [qsTr("Chosen Upscaler"), qsTr("Nearest"), qsTr("Bilinear"), qsTr("Oversample"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Lanczos"), qsTr("EwaLanczos"), qsTr("EwaLanczosSharp"), qsTr("EwaLanczosSharpest")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        firstInFocusChain: false
+                        model: [qsTr("Agrandissement sélectionné"), qsTr("Nearest"), qsTr("Bilinear"), qsTr("Oversample"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Lanczos"), qsTr("EwaLanczos"), qsTr("EwaLanczosSharp"), qsTr("EwaLanczosSharpest")]
                         currentIndex: Chiaki.settings.placeboPlaneUpscaler
                         onActivated: index => Chiaki.settings.placeboPlaneUpscaler = index
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Chosen Upscaler)")
+                        text: qsTr("(Agrandissement sélectionné)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Downscaler:")
+                        text: qsTr("Réduction :")
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        firstInFocusChain: true
-                        model: [qsTr("Custom"), qsTr("Box"), qsTr("Hermite"), qsTr("Bilinear"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Mitchell"), qsTr("Lanczos")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        firstInFocusChain: false
+                        model: [qsTr("Personnalisé"), qsTr("Box"), qsTr("Hermite"), qsTr("Bilinear"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Mitchell"), qsTr("Lanczos")]
                         currentIndex: Chiaki.settings.placeboDownscaler
                         onActivated: index => Chiaki.settings.placeboDownscaler = index
                     }
@@ -214,29 +222,29 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Plane Downscaler:")
+                        text: qsTr("Réduction des plans :")
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        firstInFocusChain: true
-                        model: [qsTr("Chosen Downscaler"), qsTr("Box"), qsTr("Hermite"), qsTr("Bilinear"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Mitchell"), qsTr("Lanczos")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        firstInFocusChain: false
+                        model: [qsTr("Réduction sélectionnée"), qsTr("Box"), qsTr("Hermite"), qsTr("Bilinear"), qsTr("Bicubic"), qsTr("Gaussian"), qsTr("Catmull Rom"), qsTr("Mitchell"), qsTr("Lanczos")]
                         currentIndex: Chiaki.settings.placeboPlaneDownscaler
                         onActivated: index => Chiaki.settings.placeboPlaneDownscaler = index
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Chosen Downscaler)")
+                        text: qsTr("(Réduction sélectionnée)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Anti-ringing Strength:")
+                        text: qsTr("Intensité anti-halos :")
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -270,11 +278,11 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Enable Deinterlace:")
+                        text: qsTr("Activer le désentrelacement :")
                     }
 
                     C.CheckBox {
@@ -284,18 +292,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(no)")
+                        text: qsTr("(Non)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Preset:")
+                        text: qsTr("Préréglage :")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        model: [qsTr("Default")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        model: [qsTr("Par défaut")]
                         currentIndex: Chiaki.settings.placeboDeinterlacePreset
                         enabled: Chiaki.settings.placeboDeinterlaceEnabled
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
@@ -304,18 +312,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Default)")
+                        text: qsTr("(Par défaut)")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Algorithm:")
+                        text: qsTr("Algorithme :")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
                         model: [qsTr("Weave"), qsTr("Bob"), qsTr("Yadif"), qsTr("Bwdif")]
                         currentIndex: Chiaki.settings.placeboDeinterlaceAlgorithm
                         enabled: Chiaki.settings.placeboDeinterlaceEnabled
@@ -331,7 +339,7 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Skip spatial check:")
+                        text: qsTr("Ignorer la vérification spatiale :")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
 
@@ -345,7 +353,7 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(no)")
+                        text: qsTr("(Non)")
                         visible: Chiaki.settings.placeboDeinterlaceEnabled
                     }
                 }
@@ -361,15 +369,15 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Deband Enabled:")
+                        text: qsTr("Correction des bandes :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Enable Debanding")
+                        text: qsTr("Activer la correction")
                         checked: Chiaki.settings.placeboDebandEnabled
                         onToggled: Chiaki.settings.placeboDebandEnabled = checked
                     }
@@ -377,18 +385,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Checked)")
+                        text: qsTr("(Coché)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Deband Preset:")
+                        text: qsTr("Préréglage :")
                         visible: Chiaki.settings.placeboDebandEnabled
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        model: [qsTr("Custom"), qsTr("Default")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        model: [qsTr("Personnalisé"), qsTr("Par défaut")]
                         currentIndex: Chiaki.settings.placeboDebandPreset
                         onActivated: index => Chiaki.settings.placeboDebandPreset = index
                         visible: Chiaki.settings.placeboDebandEnabled
@@ -396,18 +404,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Custom)")
+                        text: qsTr("(Personnalisé)")
                         visible: Chiaki.settings.placeboDebandEnabled
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Deband Iterations:")
+                        text: qsTr("Nombre d'itérations :")
                         visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0
                         to: 16
                         stepSize: 1
@@ -433,12 +441,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Deband Threshold:")
+                        text: qsTr("Seuil de correction :")
                         visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
@@ -464,12 +472,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Deband Radius:")
+                        text: qsTr("Rayon de correction :")
                         visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
@@ -495,12 +503,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Deband Grain:")
+                        text: qsTr("Grain :")
                         visible: Chiaki.settings.placeboDebandEnabled && (Chiaki.settings.placeboDebandPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
@@ -536,33 +544,33 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Sigmoidization Enabled:")
+                        text: qsTr("Correction sigmoïde :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Enable Sigmoidization")
+                        text: qsTr("Activer la correction")
                         checked: Chiaki.settings.placeboSigmoidEnabled
                         onToggled: Chiaki.settings.placeboSigmoidEnabled = checked
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Checked)")
+                        text: qsTr("(Coché)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Sigmoid Preset:")
+                        text: qsTr("Préréglage :")
                         visible: Chiaki.settings.placeboSigmoidEnabled
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        model: [qsTr("Custom"), qsTr("Default")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        model: [qsTr("Personnalisé"), qsTr("Par défaut")]
                         currentIndex: Chiaki.settings.placeboSigmoidPreset
                         onActivated: index => Chiaki.settings.placeboSigmoidPreset = index
                         visible: Chiaki.settings.placeboSigmoidEnabled
@@ -570,18 +578,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Custom)")
+                        text: qsTr("(Personnalisé)")
                         visible: Chiaki.settings.placeboSigmoidEnabled
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Sigmoid Center:")
+                        text: qsTr("Centre de la sigmoïde :")
                         visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 1.00
                         stepSize: 0.01
@@ -607,12 +615,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Sigmoid Slope:")
+                        text: qsTr("Pente de la sigmoïde :")
                         visible: Chiaki.settings.placeboSigmoidEnabled && (Chiaki.settings.placeboSigmoidPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 1.0
                         to: 20.0
                         stepSize: 0.1
@@ -648,33 +656,33 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Color Adjustment Enabled:")
+                        text: qsTr("Réglages colorimétriques :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Enable Color Adjustment")
+                        text: qsTr("Activer les réglages")
                         checked: Chiaki.settings.placeboColorAdjustmentEnabled
                         onToggled: Chiaki.settings.placeboColorAdjustmentEnabled = checked
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Checked)")
+                        text: qsTr("(Coché)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Color Adjustment Preset:")
+                        text: qsTr("Préréglage :")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        model: [qsTr("Custom"), qsTr("Neutral")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        model: [qsTr("Personnalisé"), qsTr("Neutre")]
                         currentIndex: Chiaki.settings.placeboColorAdjustmentPreset
                         onActivated: index => Chiaki.settings.placeboColorAdjustmentPreset = index
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled
@@ -682,18 +690,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Custom)")
+                        text: qsTr("(Personnalisé)")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Brightness:")
+                        text: qsTr("Luminosité :")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: -1.00
                         to: 1.00
                         stepSize: 0.01
@@ -719,12 +727,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Contrast:")
+                        text: qsTr("Contraste :")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
@@ -750,12 +758,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Saturation:")
+                        text: qsTr("Saturation :")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
@@ -781,12 +789,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Hue:")
+                        text: qsTr("Teinte :")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.00
                         to: 6.28
                         stepSize: 0.01
@@ -812,12 +820,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Gamma:")
+                        text: qsTr("Gamma :")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
@@ -843,12 +851,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Temperature:")
+                        text: qsTr("Température :")
                         visible: Chiaki.settings.placeboColorAdjustmentEnabled && (Chiaki.settings.placeboColorAdjustmentPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: -1.143
                         to: 5.286
                         stepSize: 0.001
@@ -884,33 +892,33 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("HDR Peak Detection Enabled:")
+                        text: qsTr("Détection des pics HDR :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Enable HDR Peak Detection")
+                        text: qsTr("Activer la détection")
                         checked: Chiaki.settings.placeboPeakDetectionEnabled
                         onToggled: Chiaki.settings.placeboPeakDetectionEnabled = checked
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Checked)")
+                        text: qsTr("(Coché)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Peak Detection Preset:")
+                        text: qsTr("Préréglage :")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        model: [qsTr("Custom"), qsTr("Default"), qsTr("High Quality")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        model: [qsTr("Personnalisé"), qsTr("Par défaut"), qsTr("Haute qualité")]
                         currentIndex: Chiaki.settings.placeboPeakDetectionPreset
                         onActivated: index => Chiaki.settings.placeboPeakDetectionPreset = index
                         visible: Chiaki.settings.placeboPeakDetectionEnabled
@@ -918,18 +926,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(High Quality)")
+                        text: qsTr("(Haute qualité)")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Peak Smoothing Period:")
+                        text: qsTr("Période de lissage :")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 1000.0
                         stepSize: 0.1
@@ -955,12 +963,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Scene Threshold Low:")
+                        text: qsTr("Seuil de scène bas :")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
@@ -986,12 +994,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Scene Threshold High:")
+                        text: qsTr("Seuil de scène haut :")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
@@ -1017,12 +1025,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Peak Percentile:")
+                        text: qsTr("Percentile des pics :")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 100.0
                         stepSize: 0.001
@@ -1048,12 +1056,12 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Black Cutoff:")
+                        text: qsTr("Seuil des noirs :")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
                     }
 
-                    C.Slider {
-                        Layout.preferredWidth: 250
+                    C.GameHubSettingsSlider {
+                        Layout.preferredWidth: Math.min(250, Math.max(100, Math.floor(dialog.width * 0.25)))
                         from: 0.0
                         to: 100.0
                         stepSize: 0.1
@@ -1079,12 +1087,12 @@ DialogView {
 
                     Label {
                     Layout.alignment: Qt.AlignRight
-                    text: qsTr("Allow Delayed Peak:")
+                    text: qsTr("Autoriser le décalage :")
                     visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
                     }   
 
                     C.CheckBox {
-                        text: qsTr("Enable 1-Frame Delayed Peak")
+                        text: qsTr("Autoriser un retard d'une image")
                         checked: Chiaki.settings.placeboPeakDetectionAllowDelayedPeak
                         onToggled: Chiaki.settings.placeboPeakDetectionAllowDelayedPeak = checked
                         visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
@@ -1092,7 +1100,7 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Unchecked)")
+                        text: qsTr("(Décoché)")
                         visible: Chiaki.settings.placeboPeakDetectionEnabled && (Chiaki.settings.placeboPeakDetectionPreset == 0)
                     }
                 }
@@ -1108,33 +1116,33 @@ DialogView {
                     }
                     columns: 3
                     rowSpacing: 10
-                    columnSpacing: 20
+                    columnSpacing: Math.min(20, Math.max(8, Math.floor(dialog.width / 50)))
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Color Mapping Enabled:")
+                        text: qsTr("Mappage des couleurs :")
                     }
 
                     C.CheckBox {
-                        text: qsTr("Use Color Mapping Settings")
+                        text: qsTr("Activer le mappage")
                         checked: Chiaki.settings.placeboColorMappingEnabled
                         onToggled: Chiaki.settings.placeboColorMappingEnabled = checked
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(Checked)")
+                        text: qsTr("(Coché)")
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Color Mapping Preset:")
+                        text: qsTr("Préréglage :")
                         visible: Chiaki.settings.placeboColorMappingEnabled
                     }
 
-                    C.ComboBox {
-                        Layout.preferredWidth: 400
-                        model: [qsTr("Custom"), qsTr("Default"), qsTr("High Quality")]
+                    C.GameHubSettingsComboBox {
+                        Layout.preferredWidth: Math.min(400, Math.max(120, Math.floor(dialog.width * 0.4)))
+                        model: [qsTr("Personnalisé"), qsTr("Par défaut"), qsTr("Haute qualité")]
                         currentIndex: Chiaki.settings.placeboColorMappingPreset
                         onActivated: index => Chiaki.settings.placeboColorMappingPreset = index
                         visible: Chiaki.settings.placeboColorMappingEnabled
@@ -1142,18 +1150,18 @@ DialogView {
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("(High Quality)")
+                        text: qsTr("(Haute qualité)")
                         visible: Chiaki.settings.placeboColorMappingEnabled
                     }
 
                     Label {
                         Layout.alignment: Qt.AlignRight
-                        text: qsTr("Color Mapping Settings:")
+                        text: qsTr("Paramètres de mappage :")
                         visible: Chiaki.settings.placeboColorMappingEnabled && Chiaki.settings.placeboColorMappingPreset == 0
                     }
 
                     C.Button {
-                        text: qsTr("Open")
+                        text: qsTr("Ouvrir")
                         onClicked: root.showPlaceboColorMappingDialog()
                         visible: Chiaki.settings.placeboColorMappingEnabled && Chiaki.settings.placeboColorMappingPreset == 0
                         Material.roundedScale: Material.SmallScale

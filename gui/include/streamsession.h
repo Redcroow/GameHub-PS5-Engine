@@ -3,6 +3,7 @@
 #ifndef CHIAKI_STREAMSESSION_H
 #define CHIAKI_STREAMSESSION_H
 
+#include <QStringList>
 #include <chiaki/session.h>
 #include <chiaki/opusdecoder.h>
 #include <chiaki/opusencoder.h>
@@ -73,6 +74,7 @@ class SdeckHapticsWorker;
 		QMap<Qt::Key, int> key_map;
 		Decoder decoder;
 		QString hw_decoder;
+		QStringList hardware_decoder_fallbacks;
 		AVBufferRef *hw_device_ctx;
 		QString audio_out_device;
 		QString audio_in_device;

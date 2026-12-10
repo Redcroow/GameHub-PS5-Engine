@@ -6,9 +6,17 @@
 #include <ps5registrationservice.h>
 #include <qmlmainwindow.h>
 #include <qmlbackend.h>
+#include <controllermanager.h>
+#ifdef CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
+#include <SDL.h>
+#endif
 #include <cstdio>
 
 #include <QCoreApplication>
+#include <QGuiApplication>
+#include <QDebug>
+#include <QScreen>
+#include <QtGui/qscreen_platform.h>
 #include <QHostAddress>
 #include <QElapsedTimer>
 #include <QJsonArray>
@@ -95,11 +103,11 @@ namespace
 constexpr qsizetype MaxMessageBytes = 4096;
 constexpr qsizetype MaxResponseBytes = 64 * 1024; // excludes LF
 
-// One pending request and three latest snapshots. No pipe I/O under this lock.
+// One pending request and four latest snapshots. No pipe I/O under this lock.
 class TransportMailbox final
 {
 public:
-    enum class Work { Stop, End, Request, Snapshot, Operations, Session };
+    enum class Work { Stop, End, Request, Snapshot, Operations, Session, Input };
 
     void Publish(QJsonObject value)
     {
@@ -150,6 +158,15 @@ public:
         return session_snapshot;
     }
 
+    void PublishInput(QJsonObject value)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(input_snapshot != value) {
+            input_snapshot = std::move(value);
+            changed.notify_all();
+        }
+    }
+
     bool Push(QByteArray line)
     {
         std::unique_lock<std::mutex> lock(mutex);
@@ -180,6 +197,7 @@ public:
         bool subscribed, const QJsonObject &last,
         bool operations_subscribed, const QJsonObject &last_operations,
         bool session_subscribed, const QJsonObject &last_session,
+        bool input_subscribed, const QJsonObject &last_input,
         bool prefer_request, int next_channel,
         QByteArray &line, QJsonObject &value, int &code)
     {
@@ -189,7 +207,8 @@ public:
                    (subscribed && snapshot != last) ||
                    (operations_subscribed &&
                     operations_snapshot != last_operations) ||
-                   (session_subscribed && session_snapshot != last_session);
+                   (session_subscribed && session_snapshot != last_session) ||
+                   (input_subscribed && input_snapshot != last_input);
         });
         if(stopped)
             return Work::Stop;
@@ -206,13 +225,14 @@ public:
             operations_snapshot != last_operations;
 
         const bool session_pending = session_subscribed && session_snapshot != last_session;
+        const bool input_pending = input_subscribed && input_snapshot != last_input;
         // Alternate requests and notifications; rotate fairly across all channels.
-        if((discovery_pending || operations_pending || session_pending) &&
+        if((discovery_pending || operations_pending || session_pending || input_pending) &&
            (!request || !prefer_request))
         {
-            for(int offset = 0; offset < 3; ++offset)
+            for(int offset = 0; offset < 4; ++offset)
             {
-                switch((next_channel + offset) % 3)
+                switch((next_channel + offset) % 4)
                 {
                     case 0:
                         if(discovery_pending) { value = snapshot; return Work::Snapshot; }
@@ -222,6 +242,9 @@ public:
                         break;
                     case 2:
                         if(session_pending) { value = session_snapshot; return Work::Session; }
+                        break;
+                    case 3:
+                        if(input_pending) { value = input_snapshot; return Work::Input; }
                         break;
                 }
             }
@@ -238,6 +261,7 @@ private:
     QJsonObject snapshot;
     QJsonObject operations_snapshot;
     QJsonObject session_snapshot;
+    QJsonObject input_snapshot;
     std::optional<QByteArray> request;
     bool stopped = false;
     bool input_done = false;
@@ -423,6 +447,47 @@ private:
 
 // All session/window actions run on the Qt owner thread. Only the small
 // public snapshot is read from the transport thread, including during GPU init.
+// The optional source window is a decimal process ID and a hexadecimal HWND.
+// Compare native monitor handles, not coordinates from different DPI spaces.
+bool ParseSourceWindow(const QString &source, DWORD &owner, quintptr &handle)
+{
+    static const QRegularExpression pattern(
+        QStringLiteral("\\A([1-9][0-9]{0,9}):([1-9a-f][0-9a-f]{0,15})\\z"));
+    const auto match = pattern.match(source);
+    if(!match.hasMatch())
+        return false;
+    bool owner_ok = false, handle_ok = false;
+    owner = match.captured(1).toUInt(&owner_ok, 10);
+    const auto raw = match.captured(2).toULongLong(&handle_ok, 16);
+    handle = static_cast<quintptr>(raw);
+    return owner_ok && handle_ok && owner != 0 && handle != 0 &&
+        static_cast<qulonglong>(handle) == raw;
+}
+
+QScreen *ResolveSourceScreen(const QString &source)
+{
+    if(!source.isEmpty()) {
+        DWORD owner = 0, actual_owner = 0;
+        quintptr handle = 0;
+        if(ParseSourceWindow(source, owner, handle)) {
+            const auto hwnd = reinterpret_cast<HWND>(handle);
+            if(IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, &actual_owner) &&
+               actual_owner == owner && GetAncestor(hwnd, GA_ROOT) == hwnd) {
+                const auto monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if(monitor) {
+                    for(auto *screen : QGuiApplication::screens()) {
+                        auto *native_screen = screen->nativeInterface<QNativeInterface::QWindowsScreen>();
+                        if(native_screen && native_screen->handle() == monitor)
+                            return screen;
+                    }
+                }
+            }
+        }
+        qWarning("GameHub PS5: source window unavailable; using primary screen");
+    }
+    return QGuiApplication::primaryScreen();
+}
+
 class ManagedLocalSession final : public QObject
 {
 public:
@@ -431,6 +496,9 @@ public:
     {
         QObject::connect(&timer, &QTimer::timeout, this, [this] { Refresh(); });
         timer.setInterval(250);
+        input_timer.setInterval(16);
+        input_timer.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&input_timer, &QTimer::timeout, this, [this] { RefreshInput(); });
         Publish();
     }
 
@@ -438,6 +506,7 @@ public:
     {
         closing = true;
         timer.stop();
+        StopInput();
         window.reset(); // Managed window destructor stops and joins the session.
         ReleaseLock();
     }
@@ -447,7 +516,7 @@ public:
         return mailbox.GetSession();
     }
 
-    QString Start(const QString &id)
+    QString Start(const QString &id, const QString &source)
     {
         if(Busy())
             return QStringLiteral("session_busy");
@@ -457,8 +526,11 @@ public:
             return invalid;
         if(!Settings::TryBeginPsnOperation(this))
             return QStringLiteral("operation_busy");
+        CloseInputControllers(); // No navigation handles during a stream.
+        if(input_enabled) PublishInputState(QStringLiteral("suspended"), {}, true);
         locked = true;
         console_id = id;
+        source_window = source;
         phase = QStringLiteral("starting");
         error.clear();
         failure.clear();
@@ -508,7 +580,113 @@ public:
         return {};
     }
 
+    // Subscription is owned by the Qt thread. It never writes directly to a pipe.
+    QJsonObject StartInput()
+    {
+        input_enabled = true;
+        RefreshInput(true);
+        input_timer.start();
+        return input_latest;
+    }
+
+    void StopInput()
+    {
+        input_enabled = false;
+        input_timer.stop();
+        CloseInputControllers();
+        input_latest = {};
+        input_payload = {};
+        input_heartbeat.invalidate();
+    }
+
 private:
+    void PublishInputState(const QString &state, const QJsonArray &rows, bool force = false)
+    {
+        const QJsonObject payload{{"state", state}, {"controllers", rows}};
+        if(!force && payload == input_payload && input_heartbeat.isValid() &&
+           input_heartbeat.elapsed() < 250)
+            return;
+        input_payload = payload;
+        input_latest = payload;
+        input_latest.insert("sequence", ++input_sequence);
+        input_heartbeat.restart();
+        mailbox.PublishInput(input_latest);
+    }
+
+    void RefreshInput(bool force = false)
+    {
+        if(!input_enabled || closing)
+            return;
+        // The stream owns its own controllers from starting through teardown.
+        if(Busy() || (window && window->getBackend()->managedSessionRetiring())) {
+            CloseInputControllers();
+            PublishInputState(QStringLiteral("suspended"), {}, force);
+            return;
+        }
+#ifdef CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
+        // Initialize the existing event pump even before the first stream.
+        ControllerManager::GetInstance();
+        if(!SDL_WasInit(SDL_INIT_GAMECONTROLLER)) {
+            PublishInputState(QStringLiteral("unavailable"), {}, force);
+            return;
+        }
+        for(auto it = input_controllers.begin(); it != input_controllers.end();) {
+            if(!SDL_GameControllerGetAttached(it.value())) {
+                SDL_GameControllerClose(it.value());
+                it = input_controllers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for(int i = 0; i < SDL_NumJoysticks() && input_controllers.size() < 16; ++i) {
+            if(!SDL_IsGameController(i))
+                continue;
+            const auto id = SDL_JoystickGetDeviceInstanceID(i);
+            if(id < 0 || input_controllers.contains(id))
+                continue;
+            if(auto *controller = SDL_GameControllerOpen(i))
+                input_controllers.insert(id, controller);
+        }
+        QJsonArray rows;
+        // ControllerManager already pumps SDL events. Read current states only.
+        for(auto it = input_controllers.cbegin(); it != input_controllers.cend(); ++it) {
+            auto *controller = it.value();
+            if(!SDL_GameControllerGetAttached(controller))
+                continue;
+            const SDL_GameControllerButton buttons[] = {
+                SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B,
+                SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN,
+                SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT
+            };
+            int mask = 0;
+            for(int i = 0; i < 6; ++i)
+                if(SDL_GameControllerGetButton(controller, buttons[i]))
+                    mask |= 1 << i;
+            const int x = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTX);
+            const int y = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTY);
+            const bool neutral = x > -8192 && x < 8192 && y > -8192 && y < 8192;
+            rows.append(QJsonObject{
+                {"id", static_cast<int>(it.key())},
+                {"x", neutral ? 0 : x},
+                {"y", neutral ? 0 : y},
+                {"buttons", mask}
+            });
+        }
+        PublishInputState(QStringLiteral("ready"), rows, force);
+#else
+        PublishInputState(QStringLiteral("unavailable"), {}, force);
+#endif
+    }
+
+    void CloseInputControllers()
+    {
+#ifdef CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
+        for(auto *controller : input_controllers)
+            SDL_GameControllerClose(controller);
+        input_controllers.clear();
+#endif
+    }
+
     bool Busy() const { return phase == "starting" || phase == "connected" || phase == "stopping"; }
 
     QString Resolve(const QString &id, QString &address) const
@@ -572,6 +750,18 @@ private:
                         Refresh();
                     });
             }
+            // The persistent window may still have the previous session's fullscreen
+            // state and geometry. Reset those while hidden, before creating the stream.
+            if(auto *screen = ResolveSourceScreen(source_window)) {
+                window->setMinimumSize(QSize(0, 0));
+                window->setMaximumSize(QSize(16777215, 16777215));
+                window->setWindowState(Qt::WindowNoState);
+                if(window->screen() != screen)
+                    window->setScreen(screen);
+                window->setGeometry(screen->geometry());
+                qInfo() << "GameHub PS5: target screen" << screen->name()
+                        << screen->geometry() << "DPR" << screen->devicePixelRatio();
+            }
             auto *backend = window->getBackend();
             StreamSessionConnectInfo info(&settings, registered.GetTarget(),
                 address, QString(), registered.GetRPRegistKey(), registered.GetRPKey(),
@@ -608,6 +798,12 @@ private:
                     elapsed.restart();
                     timer.start();
                     Publish();
+                } else if(elapsed.elapsed() >= 20000) {
+                    // A terminal state must not claim resources were released if they are stuck.
+                    error = QStringLiteral("session_stop_timeout");
+                    phase = QStringLiteral("failed");
+                    Publish();
+                    QCoreApplication::exit(1);
                 }
                 return;
             }
@@ -658,6 +854,15 @@ private:
     Settings &settings;
     DiscoverySnapshot &discovery;
     TransportMailbox &mailbox;
+#ifdef CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
+    QMap<SDL_JoystickID, SDL_GameController *> input_controllers;
+#endif
+    QTimer input_timer;
+    QElapsedTimer input_heartbeat;
+    bool input_enabled = false;
+    qint64 input_sequence = 0;
+    QJsonObject input_payload;
+    QJsonObject input_latest;
     std::unique_ptr<QmlMainWindow> window;
     QTimer timer;
     QElapsedTimer elapsed;
@@ -670,6 +875,7 @@ private:
     QString error;
     QString failure;
     QString console_id;
+    QString source_window;
 };
 
 // Only the transport worker writes protocol messages. Never log their contents.
@@ -778,10 +984,17 @@ QJsonObject HandleOperationRequest(
                         ? success("accepted")
                         : ErrorResponse(id, "no_active_registration");
                 }
+                else if(name == "input.subscribe")
+                    response = success(stream.StartInput());
+                else if(name == "input.unsubscribe") {
+                    stream.StopInput();
+                    response = success("unsubscribed");
+                }
                 else if(name == "session.start" || name == "session.stop")
                 {
                     const auto error = name == "session.start"
-                        ? stream.Start(params.value("consoleId").toString()) : stream.Stop();
+                        ? stream.Start(params.value("consoleId").toString(),
+                                       params.value("sourceWindow").toString()) : stream.Stop();
                     response = error.isEmpty() ? success("accepted") : ErrorResponse(id, error);
                 }
                 else if(name == "console.wakeup")
@@ -883,7 +1096,8 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
                           TransportMailbox &mailbox,
                           bool &operations_subscribed,
                           QJsonObject &last_operations,
-                          bool &session_subscribed, QJsonObject &last_session)
+                          bool &session_subscribed, QJsonObject &last_session,
+                          bool &input_subscribed, QJsonObject &last_input)
 {
     QJsonParseError parse_error;
     const auto document = QJsonDocument::fromJson(line, &parse_error);
@@ -918,10 +1132,18 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
     {
         const auto console_id = arguments.value("consoleId");
         static const QRegularExpression pattern(QStringLiteral("\\A[0-9a-f]{12}\\z"));
-        if(arguments.size() != 1 || !console_id.isString() ||
+        const bool has_source = name == "session.start" && arguments.contains("sourceWindow");
+        if(arguments.size() != (has_source ? 2 : 1) || !console_id.isString() ||
            !pattern.match(console_id.toString()).hasMatch() ||
            console_id.toString() == "000000000000")
             return ErrorResponse(response_id, "invalid_request");
+        if(has_source) {
+            const auto source = arguments.value("sourceWindow");
+            DWORD owner = 0;
+            quintptr handle = 0;
+            if(!source.isString() || !ParseSourceWindow(source.toString(), owner, handle))
+                return ErrorResponse(response_id, "invalid_request");
+        }
     }
     else if(name == "registration.begin")
     {
@@ -961,6 +1183,17 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
         session_subscribed = false;
         last_session = QJsonObject{};
         return {{"type", "response"}, {"id", id}, {"ok", true}, {"result", "unsubscribed"}};
+    }
+
+    if(name == "input.subscribe" || name == "input.unsubscribe")
+    {
+        const auto response = HandleOperationRequest(auth, registration, discovery, stream,
+            name, arguments, id, stopping);
+        if(response.value("ok").toBool()) {
+            input_subscribed = name == "input.subscribe";
+            last_input = input_subscribed ? response.value("result").toObject() : QJsonObject{};
+        }
+        return response;
     }
 
     if(name == "psn.status" ||
@@ -1102,6 +1335,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
     bool subscribed = false;
     bool operations_subscribed = false;
     bool session_subscribed = false;
+    bool input_subscribed = false;
 
     bool prefer_request = true;
     int next_channel = 0;
@@ -1109,6 +1343,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
     QJsonObject last;
     QJsonObject last_operations;
     QJsonObject last_session;
+    QJsonObject last_input;
     while(!stopping.load())
     {
         QByteArray line;
@@ -1118,6 +1353,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
             subscribed, last,
             operations_subscribed, last_operations,
             session_subscribed, last_session,
+            input_subscribed, last_input,
             prefer_request, next_channel,
             line, value, code))
         {
@@ -1132,7 +1368,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
                     line, shutdown, discovery, auth,
                     registration, stream, stopping, subscribed, last,
                     mailbox, operations_subscribed, last_operations,
-                    session_subscribed, last_session);
+                    session_subscribed, last_session, input_subscribed, last_input);
                 if(!WriteMessage(output, response))
                     return stopping.load() ? 0 : 1;
                 if(shutdown)
@@ -1166,6 +1402,14 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
                 if(!WriteMessage(output, {{"type", "event"}, {"event", "session.changed"}, {"data", value}}))
                     return stopping.load() ? 0 : 1;
                 last_session = std::move(value);
+                prefer_request = true;
+                next_channel = 3;
+                break;
+
+            case TransportMailbox::Work::Input:
+                if(!WriteMessage(output, {{"type", "event"}, {"event", "input.changed"}, {"data", value}}))
+                    return stopping.load() ? 0 : 1;
+                last_input = std::move(value);
                 prefer_request = true;
                 next_channel = 0;
                 break;

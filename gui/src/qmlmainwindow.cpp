@@ -1,4 +1,9 @@
 #include <QDir>
+
+#ifdef Q_OS_WIN
+#include <qpa/qplatformwindow.h>
+#include <qpa/qplatformwindow_p.h>
+#endif
 #include "qmlmainwindow.h"
 #include "qmlbackend.h"
 #include "qmlsvgprovider.h"
@@ -2797,6 +2802,17 @@ void QmlMainWindow::requestOverlayUpdate()
 
 void QmlMainWindow::presentStartupWarmupFrame(unsigned width, unsigned height, bool hdr)
 {
+#ifdef Q_OS_WIN
+    // Avoid synthetic-frame colour artifacts when reconnecting
+    // with the managed Windows OpenGL compatibility renderer.
+    // Preserve the Vulkan startup warmup path.
+    if (managed_stream && render_backend == RenderBackend::OpenGL) {
+        qCInfo(chiakiGui)
+            << "GameHub OpenGL: waiting for the first decoded video frame";
+        return;
+    }
+#endif
+
     if (has_video || width == 0 || height == 0)
         return;
 
@@ -4918,6 +4934,23 @@ void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
         if (!this->handle())
             this->create();
 
+#ifdef Q_OS_WIN
+        // Keep Windows DWM composition available for
+        // secondary OpenGL fullscreen overlay windows.
+        if (managed_stream) {
+            using namespace QNativeInterface::Private;
+
+            if (auto *windowsWindow =
+                    dynamic_cast<QWindowsWindow *>(this->handle())) {
+                windowsWindow->setHasBorderInFullScreen(true);
+
+                qCInfo(chiakiGui)
+                    << "GameHub OpenGL: fullscreen border enabled:"
+                    << windowsWindow->hasBorderInFullScreen();
+            }
+        }
+#endif
+
         if (!makeOpenGLContextCurrent()) {
             qCWarning(chiakiGui) << "Failed to make QOpenGLContext current";
             return false;
@@ -5164,6 +5197,21 @@ renderer_backend_ready:
         if (!quick_sem)
             qCCritical(chiakiGui) << "Failed to create quick Vulkan semaphore";
     }
+
+#ifdef Q_OS_WIN
+    // Keep Qt Quick secondary windows on the GUI thread
+    // when using the managed OpenGL compatibility renderer.
+    if (managed_stream && render_backend == RenderBackend::OpenGL &&
+            !qEnvironmentVariableIsSet("QSG_RENDER_LOOP")) {
+        if (qputenv("QSG_RENDER_LOOP", QByteArray("basic"))) {
+            qCInfo(chiakiGui)
+                << "GameHub OpenGL: requesting Qt Quick basic render loop";
+        } else {
+            qCWarning(chiakiGui)
+                << "GameHub OpenGL: failed to configure Qt Quick render loop";
+        }
+    }
+#endif
 
     quick_render = new RenderControl(this);
 
@@ -5440,7 +5488,10 @@ void QmlMainWindow::fullscreenTime()
         setStreamWindowAdjustable(false);
     else
         setWindowAdjustable(false);
-    setMinimumSize(size());
+    if (managed_stream)
+        setMinimumSize(QSize(0, 0));
+    else
+        setMinimumSize(size());
     if(windowState() == Qt::WindowMaximized)
         was_maximized = true;
     else
@@ -6118,6 +6169,24 @@ void QmlMainWindow::destroySwapchain()
             swapchain_size = QSize();
             return;
         }
+
+        // Finish any pending Qt Quick frame before releasing its target.
+        if (quick_frame) {
+            endFrame();
+            if (!makeOpenGLContextCurrent()) {
+                qCWarning(chiakiGui)
+                    << "Failed to restore OpenGL context during swapchain cleanup";
+                swapchain_size = QSize();
+                return;
+            }
+        }
+
+        // Release non-owning references before deleting the framebuffer.
+        quick_window->setRenderTarget(QQuickRenderTarget());
+
+        if (quick_tex)
+            pl_tex_destroy(placeboGpu(), &quick_tex);
+
         delete quick_fbo;
         quick_fbo = nullptr;
         doneOpenGLContextCurrent();
@@ -6479,8 +6548,10 @@ void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QSt
 
         // Managed mode must never replace the parent's IPC process with a detached child.
         if (managed_stream) {
+            // Reserved IPC process exit code, mirrored by Electron's supervisor.
+            // Only a detected Vulkan renderer failure requests an OpenGL recovery.
             QTimer::singleShot(0, QGuiApplication::instance(), [] {
-                QCoreApplication::exit(1);
+                QCoreApplication::exit(86);
             });
             return;
         }
@@ -6989,7 +7060,6 @@ void QmlMainWindow::render()
                 logQuickBeginFrameStats(quick_begin_after_us, quick_begin_after_us - quick_begin_begin_us);
             if (quick_frame) {
                 const qint64 quick_render_call_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-                clearQuickOpenGLTarget(quick_fbo);
                 quick_render->render();
                 const qint64 quick_render_call_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
                 if (quick_render_call_after_us >= quick_render_call_begin_us)
@@ -7478,8 +7548,6 @@ void QmlMainWindow::render()
                 logQuickBeginFrameStats(quick_begin_after_us, quick_begin_after_us - quick_begin_begin_us);
             if (quick_frame) {
                 const qint64 quick_render_call_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-                if (render_backend == RenderBackend::OpenGL)
-                    clearQuickOpenGLTarget(quick_fbo);
                 quick_render->render();
                 const qint64 quick_render_call_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
                 if (quick_render_call_after_us >= quick_render_call_begin_us)

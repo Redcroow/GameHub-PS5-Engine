@@ -60,6 +60,7 @@ class ControllerManager : public QObject
 		uint8_t GetDualSenseIntensity() { return dualsense_intensity; };
 		void creatingControllerMapping(bool creating_controller_mapping);
 		QSet<int> GetAvailableControllers();
+		bool HasLiveControllers() const;
 		Controller *OpenController(int device_id);
 
 	signals:

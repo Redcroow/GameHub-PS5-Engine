@@ -115,7 +115,7 @@ public:
     Q_ENUM(PsnConnectState);
     QmlBackend(Settings *settings, QmlMainWindow *window, bool managed = false);
     bool managedStream() const { return managed_stream; }
-    bool managedSessionRetiring() const { return !managed_retiring_session.isNull(); }
+    bool managedSessionRetiring() const;
     void shutdownManagedSession();
     ~QmlBackend();
 
@@ -288,11 +288,13 @@ private:
     void updateStreamShortcut();
     QString getExecutable();
     void teardownSession();
+    void releaseManagedControllers();
 
     Settings *settings = {};
     QmlSettings *settings_qml = {};
     QmlMainWindow *window = {};
     const bool managed_stream;
+    bool managed_controllers_active = false;
     QPointer<StreamSession> managed_retiring_session;
     QAtomicInteger<quint64> managed_frame_generation{0};
     QObject *managed_frame_context = nullptr;

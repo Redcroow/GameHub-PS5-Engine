@@ -6,6 +6,7 @@
 #include <chiaki/thread.h>
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,9 +53,26 @@ struct chiaki_ffmpeg_decoder_t
 	uint8_t synthetic_candidate_count;
 };
 
+CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_supports_hw_device(
+        ChiakiCodec codec, const char *hw_decoder_name);
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *decoder, ChiakiLog *log,
 		ChiakiCodec codec, unsigned int max_fps, const char *hw_decoder_name, AVBufferRef *hw_device_ctx,
 		ChiakiFfmpegFrameAvailable frame_available_cb, void *frame_available_cb_user);
+// Candidates are ordered hardware preferences. Software is attempted once, last.
+// A failed attempt releases its resources before the next initialization.
+typedef struct chiaki_ffmpeg_decoder_candidate_t
+{
+    const char *name;
+    AVBufferRef *device_ctx;
+} ChiakiFfmpegDecoderCandidate;
+
+CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init_candidates(
+    ChiakiFfmpegDecoder *decoder, ChiakiLog *log, ChiakiCodec codec,
+    unsigned int max_fps, const ChiakiFfmpegDecoderCandidate *candidates,
+    size_t candidate_count, ChiakiFfmpegFrameAvailable frame_available_cb,
+    void *frame_available_cb_user);
+
 CHIAKI_EXPORT void chiaki_ffmpeg_decoder_fini(ChiakiFfmpegDecoder *decoder);
 CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user);
 CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDecoder *decoder, int32_t *frames_lost);

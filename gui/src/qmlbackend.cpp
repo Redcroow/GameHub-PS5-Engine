@@ -285,6 +285,14 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window, bool managed)
     connect(worker, &PsnConnectionWorker::resultReady, this, &QmlBackend::checkPsnConnection);
     connect(&psn_hosts_watcher, &QFutureWatcher<void>::finished, [this]{ this->updating_psn_hosts = false; });
     psn_connection_thread.start();
+    connect(&managed_remote_cleanup, &QFutureWatcher<void>::finished, this, [this] {
+        if(!managed_remote_cleaning)
+            return;
+        managed_remote_cleaning = false;
+        teardownSession();
+        emit sessionChanged(nullptr);
+        sleep_inhibit->release();
+    });
 
     setConnectState(PsnConnectState::NotStarted);
     connect(settings_qml, &QmlSettings::audioVolumeChanged, this, &QmlBackend::updateAudioVolume);
@@ -498,7 +506,7 @@ QmlBackend::~QmlBackend()
 
 bool QmlBackend::managedSessionRetiring() const
 {
-    return !managed_retiring_session.isNull() ||
+    return managed_remote_cleaning || !managed_retiring_session.isNull() ||
         (managed_stream && !managed_controllers_active &&
          ControllerManager::GetInstance()->HasLiveControllers());
 }
@@ -560,12 +568,51 @@ void QmlBackend::teardownSession()
     session = nullptr;
 }
 
+void QmlBackend::retireManagedRemoteSession()
+{
+    if(!session || managed_psn_pending || managed_remote_cleaning)
+        return;
+    managed_remote_cleaning = true;
+    auto stop = managed_remote_stop;
+    const bool stop_requested = managed_remote_stop_requested;
+    auto *retiring = session;
+    managed_remote_cleanup.setFuture(QtConcurrent::run([retiring, stop, stop_requested]() mutable {
+        if(stop_requested)
+            stop.waitForFinished();
+        retiring->FinishManagedRemoteTransport();
+    }));
+    emit managedRemoteCleanupStarted();
+}
+
 void QmlBackend::shutdownManagedSession()
 {
     if (!managed_stream)
         return;
+    if (session && !session_info.duid.isEmpty()) {
+        if(managed_psn_pending) {
+            managed_remote_cancelled = true;
+            session->CancelPsnConnection(false);
+            psn_connection_thread.quit();
+            psn_connection_thread.wait();
+            managed_psn_pending = false;
+        }
+        if(managed_remote_cleaning) {
+            managed_remote_cleanup.waitForFinished();
+            managed_remote_cleaning = false;
+        } else {
+            if(managed_remote_stop_requested)
+                managed_remote_stop.waitForFinished();
+            else {
+                session->CancelPsnConnection(false);
+                session->Stop();
+            }
+            // No queued connection result may restart the session during shutdown.
+            session->FinishManagedRemoteTransport();
+        }
+    }
     if (session) {
-        session->Stop();
+        if(session_info.duid.isEmpty())
+            session->Stop();
         teardownSession();
         emit sessionChanged(nullptr);
         sleep_inhibit->release();
@@ -602,7 +649,7 @@ void QmlBackend::goToSleep()
     if (managed_stream) {
         resume_session = false;
         if (session)
-            session->Stop();
+            stopSession(false);
         return;
     }
     qCInfo(chiakiGui) << "About to sleep";
@@ -955,6 +1002,20 @@ void QmlBackend::psnCancel(bool stop_thread)
 
 void QmlBackend::checkPsnConnection(const ChiakiErrorCode &err)
 {
+    if(managed_stream) {
+        if(!managed_psn_pending || !session)
+            return;
+        managed_psn_pending = false;
+        if(managed_remote_cancelled || err != CHIAKI_ERR_SUCCESS) {
+            if(!managed_remote_cancelled)
+                emit sessionError(tr("Remote Play"), tr("Remote negotiation failed"));
+            retireManagedRemoteSession();
+            return;
+        }
+        startSession(true);
+        // The managed presentation gate reveals the window on a real decoded frame.
+        return;
+    }
     switch(err)
     {
         case CHIAKI_ERR_SUCCESS:
@@ -993,12 +1054,21 @@ void QmlBackend::startSession(bool emit_session_changed)
     if (emit_session_changed)
         prepareStartupPresentation(true);
 
+    if(managed_stream && !session_info.duid.isEmpty() && managed_remote_cancelled) {
+        retireManagedRemoteSession();
+        return;
+    }
     try {
         session->Start();
     } catch (const Exception &e) {
         if (window) {
             window->resetPlaceboQueue();
             window->requestOverlayUpdate();
+        }
+        if(managed_stream && !session_info.duid.isEmpty()) {
+            emit sessionError(tr("Stream failed"), tr("Failed to start remote stream"));
+            retireManagedRemoteSession();
+            return;
         }
         teardownSession();
         emit sessionChanged(nullptr);
@@ -1014,12 +1084,19 @@ void QmlBackend::startSession(bool emit_session_changed)
 
 void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 {
-    // Managed local sessions only; remote streaming will have its own entry point.
+    const bool remote = !connect_info.duid.isEmpty();
+    const auto &mac = connect_info.expected_remote_mac;
+    const bool valid_remote = remote && connect_info.host.isEmpty() &&
+        connect_info.duid.size() == 64 &&
+        QByteArray::fromHex(connect_info.duid.toLatin1()).toHex() == connect_info.duid.toLatin1() &&
+        mac.size() == 6 && mac != QByteArray(6, '\0') && mac != QByteArray(6, '\xff') &&
+        !connect_info.psn_token.isEmpty() &&
+        QByteArray::fromBase64(connect_info.psn_account_id.toUtf8()).size() == CHIAKI_PSN_ACCOUNT_ID_SIZE;
     if (managed_stream && (managedSessionRetiring() ||
-            connect_info.settings != settings ||
-            !chiaki_target_is_ps5(connect_info.target) || connect_info.host.isEmpty() ||
-            !connect_info.duid.isEmpty() || connect_info.auto_regist)) {
-        emit error(tr("Stream failed"), tr("Invalid managed local session"));
+            connect_info.settings != settings || !chiaki_target_is_ps5(connect_info.target) ||
+            connect_info.auto_regist || (remote ? !valid_remote :
+                (connect_info.host.isEmpty() || !mac.isEmpty())))) {
+        emit error(tr("Stream failed"), tr("Invalid managed session"));
         return;
     }
     pending_recovered_frame.storeRelaxed(0);
@@ -1035,6 +1112,11 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     }
 
     session_info = connect_info;
+    if(managed_stream) {
+        managed_psn_pending = false;
+        managed_remote_cancelled = false;
+        managed_remote_stop_requested = false;
+    }
     window->setStreamMaxFPS(connect_info.video_profile.max_fps);
     disable_zero_copy = !settings->GetUseZeroCopy();
     {
@@ -1247,7 +1329,15 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     }
     try {
         session = new StreamSession(session_info, this);
+        if(managed_stream) {
+            session_info.psn_token.clear();
+            session_info.psn_account_id.clear();
+        }
     } catch (const Exception &e) {
+        if(managed_stream) {
+            session_info.psn_token.clear();
+            session_info.psn_account_id.clear();
+        }
         releaseManagedControllers();
         emit error(tr("Stream failed"), tr("Failed to initialize Stream Session: %1").arg(e.what()));
         return;
@@ -1302,6 +1392,12 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
                 [this, target_window, owned, frame_generation, frames_lost, delivery_us]() {
                     if (managed_frame_generation.loadAcquire() != frame_generation)
                         return;
+                    // On the GUI thread: the controller owns the reveal decision,
+                    // including cancellation and stale-session protection.
+                    if (!target_window->isVisible())
+                        emit managedFramePrepared();
+                    if (!target_window->isVisible())
+                        return; // OwnedFrame releases the frame if reveal was refused.
                     auto delivery = owned->value;
                     owned->value.frame = nullptr;
                     target_window->presentFrame(delivery, frames_lost, delivery_us);
@@ -1318,7 +1414,8 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         if ((managed_stream && managed_frame_generation.loadAcquire() != frame_generation) || session != session_for_connections)
             return;
 
-        if (chiaki_quit_reason_is_error(reason)) {
+        if (chiaki_quit_reason_is_error(reason) && !(managed_stream &&
+                !session_info.duid.isEmpty() && managed_remote_cancelled)) {
             QString m = tr("Chiaki Session has quit") + ":\n" + chiaki_quit_reason_string(reason);
             if (!reason_str.isEmpty())
                 m += "\n" + tr("Reason") + ": \"" + reason_str + "\"";
@@ -1333,6 +1430,10 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             logged_hw_transfer_failures.clear();
         }
 
+        if(managed_stream && !session_info.duid.isEmpty()) {
+            retireManagedRemoteSession();
+            return;
+        }
         teardownSession();
         emit sessionChanged(session);
 
@@ -1347,16 +1448,18 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 #endif
     });
 
-    connect(session, &StreamSession::LoginPINRequested, this, [this, connect_info, frame_generation](bool incorrect) {
+    connect(session, &StreamSession::LoginPINRequested, this, [this, initial_pin = connect_info.initial_login_pin, frame_generation](bool incorrect) {
         if (managed_stream && (managed_frame_generation.loadAcquire() != frame_generation || !session))
             return;
-        if (!connect_info.initial_login_pin.isEmpty() && incorrect == false)
-            session->SetLoginPIN(connect_info.initial_login_pin);
+        if (!initial_pin.isEmpty() && incorrect == false)
+            session->SetLoginPIN(initial_pin);
         else
             emit sessionPinDialogRequested();
     });
 
-    connect(session, &StreamSession::DataHolepunchProgress, this, [this](bool finished) {
+    connect(session, &StreamSession::DataHolepunchProgress, this, [this, session_for_connections, frame_generation](bool finished) {
+        if(managed_stream && (managed_frame_generation.loadAcquire() != frame_generation || session != session_for_connections))
+            return;
         if(finished)
         {
             setConnectState(PsnConnectState::DataConnectionFinished);
@@ -1410,6 +1513,11 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     else
     {
         setDiscoveryEnabled(false);
+        if(managed_stream) {
+            managed_psn_pending = true;
+            emit psnConnect(session, session_info.duid, true);
+            return;
+        }
         emit showPsnView();
         if(session_info.auto_regist)
             setConnectState(PsnConnectState::RegisteringConsole);
@@ -1429,7 +1537,7 @@ bool QmlBackend::closeRequested()
         if (session->IsConnected())
             emit sessionStopDialogRequested();
         else
-            session->Stop();
+            stopSession(false);
         return false;
     }
 
@@ -1697,6 +1805,8 @@ void QmlBackend::autoRegister()
 
 void QmlBackend::finishAutoRegister(const ChiakiRegisteredHost &host)
 {
+    if(managed_stream)
+        return;
     QString nickname(host.server_nickname);
     if(!regist_dialog_server.discovery_host.ps5 && regist_dialog_server.discovery_host.host_name != nickname)
     {
@@ -1887,6 +1997,22 @@ void QmlBackend::stopSession(bool sleep)
         return;
 
     if (managed_stream) {
+        if(!session_info.duid.isEmpty()) {
+            if(managed_remote_cleaning || managed_remote_cancelled)
+                return;
+            managed_remote_cancelled = true;
+            if (sleep && session->IsConnected())
+                session->GoToBed();
+            session->CancelPsnConnection(false);
+            // Do not stop or destroy a session whose negotiation worker is active.
+            // Its result callback will retire it without ever starting the stream.
+            if(managed_psn_pending)
+                return;
+            auto *stopping = session;
+            managed_remote_stop_requested = true;
+            managed_remote_stop = QtConcurrent::run([stopping] { stopping->Stop(); });
+            return;
+        }
         if (sleep)
             session->GoToBed();
         session->Stop();
@@ -2611,7 +2737,7 @@ void QmlBackend::updateDiscoveryHosts()
 
 void QmlBackend::prepareStartupPresentation(bool present_warmup)
 {
-    if (!window)
+    if (!window || (managed_stream && !window->isVisible()))
         return;
 
     const auto &connect_info = session_info;

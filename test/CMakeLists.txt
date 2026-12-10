@@ -74,3 +74,16 @@ add_test(NAME gamehub-log-filter
 set_tests_properties(gamehub-log-filter PROPERTIES
     FAIL_REGULAR_EXPRESSION "FAKE_NATIVE_SECRET;DROP_TEST_MESSAGE"
 )
+
+if(CHIAKI_ENABLE_GUI)
+    add_test(NAME gamehub-psn-remote-matching-test
+        COMMAND $<TARGET_FILE:gamehub-psn-remote-matching-test>)
+endif()
+
+add_executable(gamehub-remote-identity-test gamehub_remote_identity_test.c)
+target_link_libraries(gamehub-remote-identity-test PRIVATE chiaki-lib)
+add_test(NAME gamehub-remote-identity COMMAND gamehub-remote-identity-test)
+
+# Deterministic tests of the internal remote negotiation wait implementation.
+add_executable(gamehub-remote-wait-test gamehub_remote_wait_test.c)
+add_test(NAME gamehub-remote-wait COMMAND gamehub-remote-wait-test)

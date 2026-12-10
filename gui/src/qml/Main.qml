@@ -321,7 +321,10 @@ Item {
 
     function showStreamView() {
         clearManagedStreamSettings(false);
-        stack.replace(stack.get(0), streamViewComponent);
+        if (Chiaki.managedStream)
+            stack.replace(stack.get(0), streamViewComponent, {}, StackView.Immediate);
+        else
+            stack.replace(stack.get(0), streamViewComponent);
     }
 
     function showPsnView() {

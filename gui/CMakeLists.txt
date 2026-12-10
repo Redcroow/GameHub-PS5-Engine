@@ -29,6 +29,9 @@ set(SOURCE_FILES
     include/psnauthflow.h
     include/psnauthservice.h
     src/psnauthservice.cpp
+    include/psnremotematching.h
+    include/psnremotediscovery.h
+    src/psnremotediscovery.cpp
     include/ps5registrationservice.h
     src/ps5registrationservice.cpp
 	include/discoverymanager.h
@@ -496,6 +499,13 @@ if(CHIAKI_ENABLE_TESTS)
         FFMPEG::avutil
         Threads::Threads
     )
+endif()
+
+
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-psn-remote-matching-test tests/psn_remote_matching_test.cpp)
+    target_include_directories(gamehub-psn-remote-matching-test PRIVATE include)
+    target_link_libraries(gamehub-psn-remote-matching-test PRIVATE Qt::Core)
 endif()
 
 # GameHub SDL log protection tests.

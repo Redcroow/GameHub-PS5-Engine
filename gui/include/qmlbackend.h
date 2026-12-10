@@ -116,6 +116,7 @@ public:
     QmlBackend(Settings *settings, QmlMainWindow *window, bool managed = false);
     bool managedStream() const { return managed_stream; }
     bool managedSessionRetiring() const;
+    bool managedRemoteCleaning() const { return managed_remote_cleaning; }
     void shutdownManagedSession();
     ~QmlBackend();
 
@@ -226,6 +227,8 @@ public:
 
 signals:
     void sessionChanged(StreamSession *session);
+    void managedRemoteCleanupStarted();
+    void managedFramePrepared();
     void psnConnect(StreamSession *session, const QString &duid, const bool &ps5);
     void showPsnView();
     void connectStateChanged();
@@ -289,12 +292,19 @@ private:
     QString getExecutable();
     void teardownSession();
     void releaseManagedControllers();
+    void retireManagedRemoteSession();
 
     Settings *settings = {};
     QmlSettings *settings_qml = {};
     QmlMainWindow *window = {};
     const bool managed_stream;
     bool managed_controllers_active = false;
+    bool managed_psn_pending = false;
+    bool managed_remote_cancelled = false;
+    bool managed_remote_cleaning = false;
+    bool managed_remote_stop_requested = false;
+    QFuture<void> managed_remote_stop;
+    QFutureWatcher<void> managed_remote_cleanup;
     QPointer<StreamSession> managed_retiring_session;
     QAtomicInteger<quint64> managed_frame_generation{0};
     QObject *managed_frame_context = nullptr;

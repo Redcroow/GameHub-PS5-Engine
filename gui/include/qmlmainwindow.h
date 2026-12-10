@@ -165,6 +165,7 @@ public slots:
     void updateVSync();
     void updateVulkanDeferredSwap();
     void show();
+    bool prepareManagedWindow();
     void presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, qint64 decoder_delivery_us = 0);
 
     AVBufferRef *vulkanHwDeviceCtx();
@@ -194,6 +195,7 @@ private:
     void doneOpenGLContextCurrent();
 
     void init(Settings *settings, bool exit_app_on_stream_exit = false);
+    bool loadQmlRoot();
     pl_gpu placeboGpu() const;
     void update();
     void scheduleUpdate(bool force = false);

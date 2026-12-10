@@ -3,6 +3,7 @@
 #include <discoverymanager.h>
 #include <settings.h>
 #include <psnauthservice.h>
+#include <psnremotediscovery.h>
 #include <ps5registrationservice.h>
 #include <qmlmainwindow.h>
 #include <qmlbackend.h>
@@ -491,8 +492,8 @@ QScreen *ResolveSourceScreen(const QString &source)
 class ManagedLocalSession final : public QObject
 {
 public:
-    ManagedLocalSession(Settings &settings, DiscoverySnapshot &discovery, TransportMailbox &mailbox)
-        : settings(settings), discovery(discovery), mailbox(mailbox)
+    ManagedLocalSession(Settings &settings, DiscoverySnapshot &discovery, PsnRemoteDiscovery &remote, TransportMailbox &mailbox)
+        : settings(settings), discovery(discovery), remote(remote), mailbox(mailbox)
     {
         QObject::connect(&timer, &QTimer::timeout, this, [this] { Refresh(); });
         timer.setInterval(250);
@@ -516,12 +517,14 @@ public:
         return mailbox.GetSession();
     }
 
-    QString Start(const QString &id, const QString &source)
+    QString Start(const QString &id, const QString &source, bool via_psn = false)
     {
         if(Busy())
             return QStringLiteral("session_busy");
         QString address;
-        const auto invalid = Resolve(id, address);
+        const auto invalid = via_psn
+            ? (remote.ResolveCandidate(id).isEmpty() ? QStringLiteral("remote_candidate_unavailable") : QString())
+            : Resolve(id, address);
         if(!invalid.isEmpty())
             return invalid;
         if(!Settings::TryBeginPsnOperation(this))
@@ -531,6 +534,10 @@ public:
         locked = true;
         console_id = id;
         source_window = source;
+        remote_session = via_psn;
+        activation_attempted = false;
+        presentation_revealed = false;
+        video_ready = false;
         phase = QStringLiteral("starting");
         error.clear();
         failure.clear();
@@ -554,6 +561,34 @@ public:
         });
         timer.start();
         return {};
+    }
+
+    QString ActivateStream(const QString &id, bool via_psn)
+    {
+        if(remote_session != via_psn || activation_attempted || phase != "connected" ||
+           !video_ready || id != console_id || !window || !window->isVisible())
+            return QStringLiteral("skipped");
+        auto *session = window->getBackend()->qmlSession();
+        if(!session || !session->GetConnected())
+            return QStringLiteral("skipped");
+        activation_attempted = true;
+        DWORD owner = 0, actual_owner = 0;
+        quintptr handle = 0;
+        if(!ParseSourceWindow(source_window, owner, handle))
+            return QStringLiteral("skipped");
+        const auto source = reinterpret_cast<HWND>(handle);
+        const auto target = reinterpret_cast<HWND>(window->winId());
+        if(!IsWindow(source) || !IsWindow(target) ||
+           !GetWindowThreadProcessId(source, &actual_owner) || actual_owner != owner ||
+           GetAncestor(source, GA_ROOT) != source)
+            return QStringLiteral("skipped");
+        const auto foreground = GetForegroundWindow();
+        if(foreground && GetAncestor(foreground, GA_ROOT) == target)
+            return QStringLiteral("activated");
+        // Recheck the exact originating window, not just the Electron process.
+        if(!foreground || GetAncestor(foreground, GA_ROOT) != source)
+            return QStringLiteral("skipped");
+        return SetForegroundWindow(target) ? QStringLiteral("activated") : QStringLiteral("skipped");
     }
 
     QString Stop()
@@ -723,11 +758,26 @@ private:
         return {};
     }
 
+    // Only the active session can expose its persistent window. Explicit PIN
+    // interaction and intentionally disabled video are the only early exceptions.
+    void Reveal(bool interaction_required = false)
+    {
+        if(closing || stop_requested || presentation_revealed || !failure.isEmpty() ||
+           (phase != "starting" && phase != "connected") || !window ||
+           !window->getBackend()->qmlSession())
+            return;
+        presentation_revealed = true;
+        window->show();
+        if(!remote_session || interaction_required)
+            window->requestActivate();
+    }
+
     void Launch()
     {
         try {
             QString address;
-            if(!Resolve(console_id, address).isEmpty()) {
+            const QString duid = remote_session ? remote.ResolveCandidate(console_id) : QString();
+            if(remote_session ? duid.isEmpty() : !Resolve(console_id, address).isEmpty()) {
                 failure = QStringLiteral("console_not_ready");
                 Finish();
                 return;
@@ -737,11 +787,23 @@ private:
             const auto registered = settings.GetRegisteredHost(mac);
             if(!window) {
                 window = std::make_unique<QmlMainWindow>(&settings, false, true);
+                // The renderer's existing video visibility signal is independent of
+                // protocol connection and foreground permission. Observe it on Qt's owner thread.
+                QObject::connect(window.get(), &QmlMainWindow::hasVideoChanged,
+                    this, [this] { if(!closing && phase == "connected") Publish(); });
+                QObject::connect(window.get(), &QWindow::visibleChanged,
+                    this, [this](bool) { if(!closing && phase == "connected") Publish(); });
                 auto *backend = window->getBackend();
+                QObject::connect(backend, &QmlBackend::managedFramePrepared,
+                    this, [this] { Reveal(); });
+                QObject::connect(backend, &QmlBackend::sessionPinDialogRequested,
+                    this, [this] { Reveal(true); });
                 QObject::connect(backend, &QmlBackend::sessionError,
                     this, [this](const QString &, const QString &) {
                         if(Busy()) failure = QStringLiteral("session_failed");
                     });
+                QObject::connect(backend, &QmlBackend::managedRemoteCleanupStarted,
+                    this, [this] { Refresh(); });
                 QObject::connect(backend, &QmlBackend::sessionChanged,
                     this, [this](StreamSession *session) {
                         if(session)
@@ -762,19 +824,29 @@ private:
                 qInfo() << "GameHub PS5: target screen" << screen->name()
                         << screen->geometry() << "DPR" << screen->devicePixelRatio();
             }
+            if(!window->prepareManagedWindow()) {
+                failure = QStringLiteral("session_start_failed");
+                return;
+            }
             auto *backend = window->getBackend();
             StreamSessionConnectInfo info(&settings, registered.GetTarget(),
-                address, QString(), registered.GetRPRegistKey(), registered.GetRPKey(),
-                registered.GetConsolePin(), QString(), false, true, false, false);
-            // Discovery resolved the LAN target. Keep the existing local profile.
-            info.video_profile = settings.GetVideoProfileLocalPS5();
+                address, QString(), remote_session ? QByteArray() : registered.GetRPRegistKey(),
+                remote_session ? QByteArray() : registered.GetRPKey(),
+                registered.GetConsolePin(), duid, false, true, false, false);
+            if(remote_session) {
+                info.expected_remote_mac = bytes;
+                info.video_profile = settings.GetVideoProfileRemotePS5();
+                info.log_sanitize = true;
+            } else {
+                // Discovery resolved the LAN target. Keep the existing local profile.
+                info.video_profile = settings.GetVideoProfileLocalPS5();
+            }
             backend->createSession(info);
             if(!backend->qmlSession()) {
                 failure = QStringLiteral("session_start_failed");
                 return;
             }
-            window->show();
-            window->requestActivate();
+            // The first prepared real frame (or an explicit PIN prompt) reveals the window.
         } catch(...) {
             // Do not continue with a partially constructed graphics/session stack.
             failure = QStringLiteral("session_start_failed");
@@ -791,6 +863,12 @@ private:
             return;
         auto *backend = window ? window->getBackend() : nullptr;
         auto *session = backend ? backend->qmlSession() : nullptr;
+        if(backend && backend->managedRemoteCleaning() && phase != "stopping") {
+            phase = QStringLiteral("stopping");
+            elapsed.restart();
+            timer.start();
+            Publish();
+        }
         if(!session) {
             if(backend && backend->managedSessionRetiring()) {
                 if(phase != "stopping") {
@@ -798,7 +876,7 @@ private:
                     elapsed.restart();
                     timer.start();
                     Publish();
-                } else if(elapsed.elapsed() >= 20000) {
+                } else if(elapsed.elapsed() >= (remote_session ? 90000 : 20000)) {
                     // A terminal state must not claim resources were released if they are stuck.
                     error = QStringLiteral("session_stop_timeout");
                     phase = QStringLiteral("failed");
@@ -812,12 +890,22 @@ private:
         }
         if(phase == "starting" && session->GetConnected()) {
             phase = QStringLiteral("connected");
-            timer.stop();
+            elapsed.restart();
+            if(settings.GetAudioVideoDisabled() & CHIAKI_VIDEO_DISABLED)
+                Reveal(true);
             Publish();
-        } else if(phase == "starting" && elapsed.elapsed() >= 65000) {
+            if(video_ready || (settings.GetAudioVideoDisabled() & CHIAKI_VIDEO_DISABLED))
+                timer.stop();
+        } else if(phase == "connected" && video_ready) {
+            timer.stop();
+        } else if(phase == "connected" && elapsed.elapsed() >= 30000) {
+            // A successful network handshake alone must not leave the UI waiting forever.
             failure = QStringLiteral("session_start_timeout");
             Stop();
-        } else if(phase == "stopping" && elapsed.elapsed() >= 20000) {
+        } else if(phase == "starting" && elapsed.elapsed() >= (remote_session ? 240000 : 65000)) {
+            failure = QStringLiteral("session_start_timeout");
+            Stop();
+        } else if(phase == "stopping" && elapsed.elapsed() >= (remote_session ? 90000 : 20000)) {
             // Fail closed; do not allow a second session over a stuck one.
             error = QStringLiteral("session_stop_timeout");
             phase = QStringLiteral("failed");
@@ -847,12 +935,20 @@ private:
 
     void Publish()
     {
-        mailbox.PublishSession({{"phase", phase}, {"error", error},
-                  {"consoleId", console_id.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(console_id)}});
+        QJsonObject snapshot{{"phase", phase}, {"error", error},
+                  {"consoleId", console_id.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(console_id)}};
+        if(phase == "connected") {
+            // Latch once per session, so hiding/teardown cannot return to startup.
+            if(!video_ready && window && window->isVisible() && window->hasVideo())
+                video_ready = true;
+            snapshot.insert("videoReady", video_ready);
+        }
+        mailbox.PublishSession(std::move(snapshot));
     }
 
     Settings &settings;
     DiscoverySnapshot &discovery;
+    PsnRemoteDiscovery &remote;
     TransportMailbox &mailbox;
 #ifdef CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
     QMap<SDL_JoystickID, SDL_GameController *> input_controllers;
@@ -871,6 +967,10 @@ private:
     bool launch_pending = false;
     bool launching = false;
     bool stop_requested = false;
+    bool remote_session = false;
+    bool activation_attempted = false;
+    bool presentation_revealed = false;
+    bool video_ready = false;
     QString phase = QStringLiteral("idle");
     QString error;
     QString failure;
@@ -907,6 +1007,7 @@ QJsonObject ErrorResponse(const QJsonValue &id, const QString &code)
 // Account and registration operations execute on the Qt thread.
 QJsonObject HandleOperationRequest(
     PsnAuthService &auth,
+    PsnRemoteDiscovery &remote,
     Ps5RegistrationService &registration,
     DiscoverySnapshot &discovery,
     ManagedLocalSession &stream,
@@ -926,7 +1027,7 @@ QJsonObject HandleOperationRequest(
 
     const bool queued = QMetaObject::invokeMethod(
         &auth,
-        [&auth, &registration, &discovery, &stream,
+        [&auth, &remote, &registration, &discovery, &stream,
          &stopping, dispatch, name, params, id] {
             if(stopping.load() || dispatch->abandoned.load())
                 return;
@@ -944,7 +1045,13 @@ QJsonObject HandleOperationRequest(
 
                 QJsonObject response;
 
-                if(name == "psn.status")
+                if(name == "remote.status")
+                    response = success(remote.GetStatus());
+                else if(name == "remote.refresh") {
+                    const auto error = remote.Begin();
+                    response = error.isEmpty() ? success("accepted") : ErrorResponse(id, error);
+                }
+                else if(name == "psn.status")
                 {
                     response = success(auth.GetStatus());
                 }
@@ -990,11 +1097,14 @@ QJsonObject HandleOperationRequest(
                     stream.StopInput();
                     response = success("unsubscribed");
                 }
-                else if(name == "session.start" || name == "session.stop")
+                else if(name == "session.activate.remote" || name == "session.activate.local")
+                    response = success(stream.ActivateStream(params.value("consoleId").toString(),
+                        name == "session.activate.remote"));
+                else if(name == "session.start" || name == "session.start.remote" || name == "session.stop")
                 {
-                    const auto error = name == "session.start"
+                    const auto error = name != "session.stop"
                         ? stream.Start(params.value("consoleId").toString(),
-                                       params.value("sourceWindow").toString()) : stream.Stop();
+                                       params.value("sourceWindow").toString(), name == "session.start.remote") : stream.Stop();
                     response = error.isEmpty() ? success("accepted") : ErrorResponse(id, error);
                 }
                 else if(name == "console.wakeup")
@@ -1078,6 +1188,10 @@ QJsonObject HandleOperationRequest(
     {
         dispatch->abandoned.store(true);
 
+        // Optional activation must not terminate a working stream.
+        if(name == "session.activate.remote" || name == "session.activate.local")
+            return ErrorResponse(id, "activation_unavailable");
+
         // Fail closed rather than leaving the transport blocked.
         // The writer's existing error path shuts down the engine.
         throw std::runtime_error("Operation dispatch unavailable");
@@ -1089,6 +1203,7 @@ QJsonObject HandleOperationRequest(
 QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
                           DiscoverySnapshot &discovery,
                           PsnAuthService &auth,
+                          PsnRemoteDiscovery &remote,
                           Ps5RegistrationService &registration,
                           ManagedLocalSession &stream,
                           const std::atomic<bool> &stopping,
@@ -1128,11 +1243,13 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
            redirect.toString().toUtf8().size() > 3072)
             return ErrorResponse(response_id, "invalid_request");
     }
-    else if(name == "console.wakeup" || name == "session.start")
+    else if(name == "console.wakeup" || name == "session.start" || name == "session.start.remote" ||
+            name == "session.activate.remote" || name == "session.activate.local")
     {
         const auto console_id = arguments.value("consoleId");
         static const QRegularExpression pattern(QStringLiteral("\\A[0-9a-f]{12}\\z"));
-        const bool has_source = name == "session.start" && arguments.contains("sourceWindow");
+        const bool has_source = (name == "session.start" || name == "session.start.remote") &&
+            arguments.contains("sourceWindow");
         if(arguments.size() != (has_source ? 2 : 1) || !console_id.isString() ||
            !pattern.match(console_id.toString()).hasMatch() ||
            console_id.toString() == "000000000000")
@@ -1187,7 +1304,7 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
 
     if(name == "input.subscribe" || name == "input.unsubscribe")
     {
-        const auto response = HandleOperationRequest(auth, registration, discovery, stream,
+        const auto response = HandleOperationRequest(auth, remote, registration, discovery, stream,
             name, arguments, id, stopping);
         if(response.value("ok").toBool()) {
             input_subscribed = name == "input.subscribe";
@@ -1196,7 +1313,8 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
         return response;
     }
 
-    if(name == "psn.status" ||
+    if(name == "remote.status" || name == "remote.refresh" ||
+       name == "psn.status" ||
        name == "psn.login.begin" ||
        name == "psn.login.submit" ||
        name == "psn.login.cancel" ||
@@ -1204,9 +1322,10 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
        name == "registration.begin" ||
        name == "registration.cancel" ||
        name == "console.wakeup" ||
-       name == "session.start" || name == "session.stop")
+       name == "session.start" || name == "session.start.remote" || name == "session.stop" ||
+       name == "session.activate.remote" || name == "session.activate.local")
         return HandleOperationRequest(
-            auth, registration, discovery, stream,
+            auth, remote, registration, discovery, stream,
             name, arguments, id, stopping);
 
     if(name == "discovery.start")
@@ -1323,6 +1442,7 @@ int ReadRequests(HANDLE input, const std::atomic<bool> &stopping,
 // The sole writer owns the subscription and all protocol output ordering.
 int Serve(HANDLE output, const std::atomic<bool> &stopping,
           DiscoverySnapshot &discovery, PsnAuthService &auth,
+          PsnRemoteDiscovery &remote,
           Ps5RegistrationService &registration,
           ManagedLocalSession &stream,
           TransportMailbox &mailbox)
@@ -1365,7 +1485,7 @@ int Serve(HANDLE output, const std::atomic<bool> &stopping,
             {
                 bool shutdown = false;
                 const auto response = HandleRequest(
-                    line, shutdown, discovery, auth,
+                    line, shutdown, discovery, auth, remote,
                     registration, stream, stopping, subscribed, last,
                     mailbox, operations_subscribed, last_operations,
                     session_subscribed, last_session, input_subscribed, last_input);
@@ -1436,8 +1556,9 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
     TransportMailbox mailbox;
     DiscoverySnapshot discovery(settings, mailbox);
     PsnAuthService auth(settings);
+    PsnRemoteDiscovery remote(settings);
     Ps5RegistrationService registration(settings);
-    ManagedLocalSession stream(settings, discovery, mailbox);
+    ManagedLocalSession stream(settings, discovery, remote, mailbox);
 
     // Both services and their public status live on the Qt thread.
     const auto publish_operations = [&] {
@@ -1454,6 +1575,8 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
     QObject::connect(
         &registration, &Ps5RegistrationService::Changed,
         &auth, publish_operations);
+
+    QObject::connect(&remote, &PsnRemoteDiscovery::Changed, &auth, publish_operations);
 
     publish_operations();
 
@@ -1482,7 +1605,7 @@ int IpcBootstrap::Run(QCoreApplication &app, Settings &settings) const
                             GetCurrentProcess(), &handle, THREAD_TERMINATE, FALSE, 0))
             return;
         writer_handle.store(handle);
-        try { exit_code.store(Serve(output, stopping, discovery, auth, registration, stream, mailbox)); }
+        try { exit_code.store(Serve(output, stopping, discovery, auth, remote, registration, stream, mailbox)); }
         catch(...) { exit_code.store(1); }
     }));
     QObject::connect(writer.get(), &QThread::finished, &app, [&]() {

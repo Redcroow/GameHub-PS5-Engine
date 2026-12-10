@@ -2920,18 +2920,8 @@ void QmlMainWindow::setSettings(Settings *new_settings)
     this->setTitle(QGuiApplication::applicationDisplayName());
 }
 
-void QmlMainWindow::show()
+bool QmlMainWindow::loadQmlRoot()
 {
-    // One QML root and one registered singleton for the managed engine lifetime.
-    if (managed_stream) {
-        setTitle(QStringLiteral("GameHub - PlayStation 5"));
-        setWindowAdjustable(false);
-        if (quick_item) {
-            fullscreenTime();
-            QWindow::showFullScreen();
-            return;
-        }
-    }
     QQmlComponent component(qml_engine, QUrl(QStringLiteral("qrc:/Main.qml")));
     if (!component.isReady()) {
         qCCritical(chiakiGui) << "Component not ready\n" << component.errors();
@@ -2939,7 +2929,7 @@ void QmlMainWindow::show()
             QTimer::singleShot(0, this, [] { QCoreApplication::exit(1); });
         else
             QMetaObject::invokeMethod(QGuiApplication::instance(), &QGuiApplication::quit, Qt::QueuedConnection);
-        return;
+        return false;
     }
 
     QVariantMap props;
@@ -2951,7 +2941,7 @@ void QmlMainWindow::show()
             QTimer::singleShot(0, this, [] { QCoreApplication::exit(1); });
         else
             QMetaObject::invokeMethod(QGuiApplication::instance(), &QGuiApplication::quit, Qt::QueuedConnection);
-        return;
+        return false;
     }
     if (!pending_renderer_fallback_reason.isEmpty()) {
         const QString reason = pending_renderer_fallback_reason;
@@ -2959,11 +2949,33 @@ void QmlMainWindow::show()
         QMetaObject::invokeMethod(quick_item, "showRendererFallbackDialog",
                                   Q_ARG(QVariant, QVariant::fromValue(reason)));
     }
+    return true;
+}
+
+bool QmlMainWindow::prepareManagedWindow()
+{
+    Q_ASSERT(managed_stream);
+    setTitle(QStringLiteral("GameHub - PlayStation 5"));
+    setWindowAdjustable(false);
+    // Build the QML scene without exposing the native rendering surface.
+    if (!quick_item && !loadQmlRoot())
+        return false;
+    quick_item->setSize(size());
+    quick_window->resize(size());
+    return true;
+}
+
+void QmlMainWindow::show()
+{
     if (managed_stream) {
+        if (!prepareManagedWindow())
+            return;
         fullscreenTime();
         QWindow::showFullScreen();
         return;
     }
+    if (!loadQmlRoot())
+        return;
 
     auto screen_size = QGuiApplication::primaryScreen()->availableSize();
     resize(screen_size);

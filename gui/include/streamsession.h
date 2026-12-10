@@ -118,6 +118,7 @@ class SdeckHapticsWorker;
 		int32_t echo_suppress_level;
 #endif
 		QString duid;
+		QByteArray expected_remote_mac;
 		QString psn_token;
 		QString psn_account_id;
 		uint16_t dpad_touch_increment;
@@ -360,6 +361,7 @@ class StreamSession : public QObject
 		bool GetCantDisplay()	{ return cant_display; }
 		ChiakiErrorCode ConnectPsnConnection(QString duid, bool ps5);
 		void CancelPsnConnection(bool stop_thread);
+		void FinishManagedRemoteTransport();
 
 		ChiakiLog *GetChiakiLog()				{ return log.GetChiakiLog(); }
 		QList<Controller *> GetControllers()	{ return controllers.values(); }

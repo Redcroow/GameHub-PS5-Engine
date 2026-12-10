@@ -1,3 +1,5 @@
+#include <QList>
+#include <QByteArray>
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <streamsession.h>
@@ -386,6 +388,8 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	rumble_haptics_connected(false),
 	rumble_haptics_on(false)
 {
+    if(!connect_info.expected_remote_mac.isEmpty() && connect_info.expected_remote_mac.size() != 6)
+        throw ChiakiException("Invalid remote identity length");
 	mic_buf.buf = nullptr;
 	connected = false;
 	muted = true;
@@ -416,20 +420,63 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	{
 #endif
 		ffmpeg_decoder = new ChiakiFfmpegDecoder;
+
 		ChiakiLogSniffer sniffer;
 		chiaki_log_sniffer_init(&sniffer, CHIAKI_LOG_ALL, GetChiakiLog());
-		err = chiaki_ffmpeg_decoder_init(ffmpeg_decoder,
-				chiaki_log_sniffer_get_log(&sniffer),
-				chiaki_target_is_ps5(connect_info.target) ? connect_info.video_profile.codec : CHIAKI_CODEC_H264,
-				connect_info.video_profile.max_fps,
-				connect_info.hw_decoder.isEmpty() ? NULL : connect_info.hw_decoder.toUtf8().constData(),
-				connect_info.hw_device_ctx, FfmpegFrameCb, this);
-		if(err != CHIAKI_ERR_SUCCESS)
+
+		const ChiakiCodec codec =
+		    chiaki_target_is_ps5(connect_info.target)
+		        ? connect_info.video_profile.codec
+		        : CHIAKI_CODEC_H264;
+
+		QStringList candidates;
+
+		if (!connect_info.hw_decoder.isEmpty() &&
+		        connect_info.hw_decoder != "none")
+		    candidates.append(connect_info.hw_decoder);
+
+		for (const QString &name : connect_info.hardware_decoder_fallbacks)
 		{
-			QString log = QString::fromUtf8(chiaki_log_sniffer_get_buffer(&sniffer));
-			chiaki_log_sniffer_fini(&sniffer);
-			throw ChiakiException("Failed to initialize FFMPEG Decoder:\n" + log);
+		    if (!name.isEmpty() && name != "none" &&
+		        name != "auto" && name != "vulkan" &&
+		        !candidates.contains(name))
+		        candidates.append(name);
 		}
+
+		// Keep UTF-8 storage alive for the entire synchronous native retry.
+		QList<QByteArray> encoded_candidates;
+		encoded_candidates.reserve(candidates.size());
+		for (const QString &candidate : candidates)
+		    encoded_candidates.append(candidate.toUtf8());
+
+		QList<ChiakiFfmpegDecoderCandidate> native_candidates;
+		native_candidates.reserve(encoded_candidates.size());
+		for (const QByteArray &name : encoded_candidates)
+		{
+		    native_candidates.append(ChiakiFfmpegDecoderCandidate{
+		        name.constData(),
+		        name == "vulkan" ? connect_info.hw_device_ctx : nullptr});
+		}
+
+		err = chiaki_ffmpeg_decoder_init_candidates(
+		    ffmpeg_decoder, chiaki_log_sniffer_get_log(&sniffer), codec,
+		    connect_info.video_profile.max_fps, native_candidates.constData(),
+		    static_cast<size_t>(native_candidates.size()), FfmpegFrameCb, this);
+
+		if (err != CHIAKI_ERR_SUCCESS)
+		{
+		    QString log = QString::fromUtf8(
+		        chiaki_log_sniffer_get_buffer(&sniffer));
+
+		    chiaki_log_sniffer_fini(&sniffer);
+
+		    delete ffmpeg_decoder;
+		    ffmpeg_decoder = nullptr;
+
+		    throw ChiakiException(
+		        "Failed to initialize FFMPEG Decoder:\n" + log);
+		}
+
 		chiaki_log_sniffer_fini(&sniffer);
 		ffmpeg_decoder->log = GetChiakiLog();
 #if CHIAKI_LIB_ENABLE_PI_DECODER
@@ -538,19 +585,26 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	chiaki_connect_info.holepunch_session = NULL;
 	if(!connect_info.duid.isEmpty())
 	{
-		err = InitiatePsnConnection(connect_info.psn_token);
-		if (err != CHIAKI_ERR_SUCCESS)
-			throw ChiakiException("Psn Connection Failed " + QString::fromLocal8Bit(chiaki_error_string(err)));
-		chiaki_connect_info.holepunch_session = holepunch_session;
         QByteArray psn_account_id = QByteArray::fromBase64(connect_info.psn_account_id.toUtf8());
         if (psn_account_id.size() != CHIAKI_PSN_ACCOUNT_ID_SIZE) {
             throw ChiakiException((tr("Invalid Account-ID"), tr("The PSN Account-ID must be exactly %1 bytes encoded as base64.")).arg(CHIAKI_PSN_ACCOUNT_ID_SIZE));
         }
         memcpy(chiaki_connect_info.psn_account_id, psn_account_id.constData(), CHIAKI_PSN_ACCOUNT_ID_SIZE);
+        err = InitiatePsnConnection(connect_info.psn_token);
+        if(err != CHIAKI_ERR_SUCCESS)
+            throw ChiakiException("Psn Connection Failed " + QString::fromLocal8Bit(chiaki_error_string(err)));
+        chiaki_connect_info.holepunch_session = holepunch_session;
 	}
 	err = chiaki_session_init(&session, &chiaki_connect_info, GetChiakiLog());
 	if(err != CHIAKI_ERR_SUCCESS)
 		throw ChiakiException("Chiaki Session Init failed: " + QString::fromLocal8Bit(chiaki_error_string(err)));
+    if(!connect_info.expected_remote_mac.isEmpty() &&
+        chiaki_session_require_remote_mac(&session,
+            reinterpret_cast<const uint8_t *>(connect_info.expected_remote_mac.constData())) != CHIAKI_ERR_SUCCESS)
+    {
+        chiaki_session_fini(&session);
+        throw ChiakiException("Remote identity requirement rejected");
+    }
 	ChiakiCtrlDisplaySink display_sink;
 	display_sink.user = this;
 	display_sink.cantdisplay_cb = CantDisplayCb;
@@ -2802,7 +2856,24 @@ ChiakiErrorCode StreamSession::ConnectPsnConnection(QString duid, bool ps5)
 
 void StreamSession::CancelPsnConnection(bool stop_thread)
 {
-	chiaki_holepunch_main_thread_cancel(holepunch_session, stop_thread);
+    if(holepunch_session)
+        chiaki_holepunch_main_thread_cancel(holepunch_session, stop_thread);
+}
+
+void StreamSession::FinishManagedRemoteTransport()
+{
+    // Called on a worker only once the connection worker is done or a native
+    // quit event has been delivered. No Qt objects are destroyed here.
+    const bool started = session_started;
+    if(started) {
+        chiaki_session_join(&session);
+        session_started = false;
+    }
+    if(holepunch_session) {
+        chiaki_holepunch_session_disconnect(holepunch_session);
+        if(!started)
+            chiaki_holepunch_session_abandon_sockets(holepunch_session);
+    }
 }
 
 void StreamSession::TriggerFfmpegFrameAvailable()

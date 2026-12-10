@@ -3,6 +3,7 @@
 #ifndef CHIAKI_STREAMSESSION_H
 #define CHIAKI_STREAMSESSION_H
 
+#include <QStringList>
 #include <chiaki/session.h>
 #include <chiaki/opusdecoder.h>
 #include <chiaki/opusencoder.h>
@@ -73,6 +74,7 @@ class SdeckHapticsWorker;
 		QMap<Qt::Key, int> key_map;
 		Decoder decoder;
 		QString hw_decoder;
+		QStringList hardware_decoder_fallbacks;
 		AVBufferRef *hw_device_ctx;
 		QString audio_out_device;
 		QString audio_in_device;
@@ -116,6 +118,7 @@ class SdeckHapticsWorker;
 		int32_t echo_suppress_level;
 #endif
 		QString duid;
+		QByteArray expected_remote_mac;
 		QString psn_token;
 		QString psn_account_id;
 		uint16_t dpad_touch_increment;
@@ -358,6 +361,7 @@ class StreamSession : public QObject
 		bool GetCantDisplay()	{ return cant_display; }
 		ChiakiErrorCode ConnectPsnConnection(QString duid, bool ps5);
 		void CancelPsnConnection(bool stop_thread);
+		void FinishManagedRemoteTransport();
 
 		ChiakiLog *GetChiakiLog()				{ return log.GetChiakiLog(); }
 		QList<Controller *> GetControllers()	{ return controllers.values(); }

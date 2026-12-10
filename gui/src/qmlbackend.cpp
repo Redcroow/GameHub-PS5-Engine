@@ -1,4 +1,8 @@
+#include <chiaki/ffmpegdecoder.h>
 #include <QPointer>
+#include <QCoreApplication>
+#include <QEvent>
+#include <memory>
 
 #include "qmlbackend.h"
 #include <qtlogadapter.h>
@@ -253,11 +257,12 @@ void QmlRegist::regist_cb(ChiakiRegistEvent *event, void *user)
     }
 }
 
-QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
+QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window, bool managed)
     : QObject(window)
     , settings(settings)
     , settings_qml(new QmlSettings(settings, this))
     , window(window)
+    , managed_stream(managed)
 {
     const char *uri = "org.streetpea.chiaking";
     qmlRegisterSingletonInstance(uri, 1, 0, "Chiaki", this);
@@ -265,6 +270,8 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     qmlRegisterUncreatableType<QmlSettings>(uri, 1, 0, "ChiakiSettings", {});
     qmlRegisterUncreatableType<StreamSession>(uri, 1, 0, "ChiakiSession", {});
 
+    if (managed_stream)
+        managed_frame_context = new QObject(this);
     QObject *frame_obj = new QObject();
     frame_thread = new QThread(frame_obj);
     frame_thread->setObjectName("frame");
@@ -278,6 +285,14 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     connect(worker, &PsnConnectionWorker::resultReady, this, &QmlBackend::checkPsnConnection);
     connect(&psn_hosts_watcher, &QFutureWatcher<void>::finished, [this]{ this->updating_psn_hosts = false; });
     psn_connection_thread.start();
+    connect(&managed_remote_cleanup, &QFutureWatcher<void>::finished, this, [this] {
+        if(!managed_remote_cleaning)
+            return;
+        managed_remote_cleaning = false;
+        teardownSession();
+        emit sessionChanged(nullptr);
+        sleep_inhibit->release();
+    });
 
     setConnectState(PsnConnectState::NotStarted);
     connect(settings_qml, &QmlSettings::audioVolumeChanged, this, &QmlBackend::updateAudioVolume);
@@ -402,7 +417,8 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
             qCWarning(chiakiGui) << "Failed to resend Wakeup packet:" << e.what();
         }
     });
-    psn_auto_connect_timer->start(PSN_INTERNET_WAIT_SECONDS * 1000);
+    if (!managed_stream)
+        psn_auto_connect_timer->start(PSN_INTERNET_WAIT_SECONDS * 1000);
     sleep_inhibit = new SystemdInhibit(QGuiApplication::applicationName(), tr("Remote Play session"), "sleep", "delay", this);
     connect(sleep_inhibit, &SystemdInhibit::sleep, this, &QmlBackend::goToSleep);
     connect(sleep_inhibit, &SystemdInhibit::resume, this, &QmlBackend::resumeFromSleep);
@@ -416,7 +432,8 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window)
     connect(windows_wake_sleep, &WindowsWakeSleep::wokeUp, this, &QmlBackend::resumeFromSleep);
     connect(windows_wake_sleep, &WindowsWakeSleep::sleeping, this, &QmlBackend::goToSleep);
 #endif
-    refreshPsnToken();
+    if (!managed_stream)
+        refreshPsnToken();
 }
 
 bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer)
@@ -487,6 +504,33 @@ QmlBackend::~QmlBackend()
     psn_connection_thread.wait();
 }
 
+bool QmlBackend::managedSessionRetiring() const
+{
+    return managed_remote_cleaning || !managed_retiring_session.isNull() ||
+        (managed_stream && !managed_controllers_active &&
+         ControllerManager::GetInstance()->HasLiveControllers());
+}
+
+void QmlBackend::releaseManagedControllers()
+{
+    if (!managed_stream || !managed_controllers_active)
+        return;
+
+    // Prevent hotplug notifications from reacquiring devices while idle.
+    managed_controllers_active = false;
+    if (controller_mapping_controller || controller_mapping_in_progress) {
+        controller_mapping_controller = nullptr;
+        controllerMappingQuit();
+    }
+    creatingControllerMapping(false);
+    const auto retired = controllers;
+    controllers.clear();
+    for (auto *controller : retired)
+        controller->deleteLater();
+    if (!retired.isEmpty())
+        emit controllersChanged();
+}
+
 void QmlBackend::teardownSession()
 {
     if (!session)
@@ -494,6 +538,9 @@ void QmlBackend::teardownSession()
 
     GameHub::SetQtLogDestination(nullptr);
 
+    // Invalidate queued managed deliveries before the worker barrier.
+    if (managed_stream)
+        managed_frame_generation.fetchAndAddOrdered(1);
     // 1) Stop any new signal deliveries from the session, most importantly the
     //    frame-thread FfmpegFrameAvailable handler.
     session->disconnect();
@@ -508,9 +555,72 @@ void QmlBackend::teardownSession()
         QMetaObject::invokeMethod(frame_ctx, []() {}, Qt::BlockingQueuedConnection);
     }
 
+    // In managed mode the delivery context only receives frame callbacks.
+    // Discard those callbacks (and their owned frames) before destroying the
+    // decoder or graphics device. Legacy presentation remains unchanged.
+    if (managed_stream) {
+        QCoreApplication::removePostedEvents(managed_frame_context, QEvent::MetaCall);
+        managed_retiring_session = session;
+        releaseManagedControllers();
+    }
     // 3) Safe now: schedule the deferred delete and drop the member.
     session->deleteLater();
     session = nullptr;
+}
+
+void QmlBackend::retireManagedRemoteSession()
+{
+    if(!session || managed_psn_pending || managed_remote_cleaning)
+        return;
+    managed_remote_cleaning = true;
+    auto stop = managed_remote_stop;
+    const bool stop_requested = managed_remote_stop_requested;
+    auto *retiring = session;
+    managed_remote_cleanup.setFuture(QtConcurrent::run([retiring, stop, stop_requested]() mutable {
+        if(stop_requested)
+            stop.waitForFinished();
+        retiring->FinishManagedRemoteTransport();
+    }));
+    emit managedRemoteCleanupStarted();
+}
+
+void QmlBackend::shutdownManagedSession()
+{
+    if (!managed_stream)
+        return;
+    if (session && !session_info.duid.isEmpty()) {
+        if(managed_psn_pending) {
+            managed_remote_cancelled = true;
+            session->CancelPsnConnection(false);
+            psn_connection_thread.quit();
+            psn_connection_thread.wait();
+            managed_psn_pending = false;
+        }
+        if(managed_remote_cleaning) {
+            managed_remote_cleanup.waitForFinished();
+            managed_remote_cleaning = false;
+        } else {
+            if(managed_remote_stop_requested)
+                managed_remote_stop.waitForFinished();
+            else {
+                session->CancelPsnConnection(false);
+                session->Stop();
+            }
+            // No queued connection result may restart the session during shutdown.
+            session->FinishManagedRemoteTransport();
+        }
+    }
+    if (session) {
+        if(session_info.duid.isEmpty())
+            session->Stop();
+        teardownSession();
+        emit sessionChanged(nullptr);
+        sleep_inhibit->release();
+    }
+    // The application event loop may already have stopped. Finish the
+    // deferred session destruction while the video device still exists.
+    if (managed_retiring_session)
+        delete managed_retiring_session.data();
 }
 
 QmlMainWindow *QmlBackend::qmlWindow() const
@@ -536,6 +646,12 @@ void QmlBackend::updateAudioVolume()
 
 void QmlBackend::goToSleep()
 {
+    if (managed_stream) {
+        resume_session = false;
+        if (session)
+            stopSession(false);
+        return;
+    }
     qCInfo(chiakiGui) << "About to sleep";
     if (session) {
         if (this->settings->GetSuspendAction() == SuspendAction::Sleep)
@@ -556,6 +672,10 @@ void QmlBackend::resumeFromSleep()
     }
     windows_wake_sleep->setWakeState(WindowsWakeState::Awake);
 #endif
+    if (managed_stream) {
+        resume_session = false;
+        return;
+    }
     if (resume_session) {
         qCInfo(chiakiGui) << "Resuming session...";
         resume_session = false;
@@ -592,7 +712,7 @@ QList<QmlController*> QmlBackend::qmlControllers() const
 
 bool QmlBackend::canChangeProfile() const
 {
-    return !Settings::HasActivePsnOperation() &&
+    return !managed_stream && !Settings::HasActivePsnOperation() &&
            !session && !resume_session &&
            !updating_psn_hosts && !psn_hosts_future.isRunning() &&
            !findChild<QmlRegist *>();
@@ -600,6 +720,9 @@ bool QmlBackend::canChangeProfile() const
 
 void QmlBackend::profileChanged()
 {
+    if (managed_stream)
+        return;
+
     psn_reconnect_timer->stop();
     psn_auto_connect_timer->stop();
     psn_hosts.clear();
@@ -717,7 +840,8 @@ bool QmlBackend::discoveryEnabled() const
 
 void QmlBackend::setDiscoveryEnabled(bool enabled)
 {
-    discovery_manager.SetActive(enabled);
+    // The IPC service owns discovery while streaming is managed by GameHub.
+    discovery_manager.SetActive(enabled && !managed_stream);
     emit discoveryEnabledChanged();
 }
 
@@ -868,7 +992,7 @@ QVariantList QmlBackend::hosts() const
 
 bool QmlBackend::autoConnect() const
 {
-    return auto_connect_mac.GetValue();
+    return !managed_stream && auto_connect_mac.GetValue();
 }
 
 void QmlBackend::psnCancel(bool stop_thread)
@@ -878,6 +1002,20 @@ void QmlBackend::psnCancel(bool stop_thread)
 
 void QmlBackend::checkPsnConnection(const ChiakiErrorCode &err)
 {
+    if(managed_stream) {
+        if(!managed_psn_pending || !session)
+            return;
+        managed_psn_pending = false;
+        if(managed_remote_cancelled || err != CHIAKI_ERR_SUCCESS) {
+            if(!managed_remote_cancelled)
+                emit sessionError(tr("Remote Play"), tr("Remote negotiation failed"));
+            retireManagedRemoteSession();
+            return;
+        }
+        startSession(true);
+        // The managed presentation gate reveals the window on a real decoded frame.
+        return;
+    }
     switch(err)
     {
         case CHIAKI_ERR_SUCCESS:
@@ -916,12 +1054,21 @@ void QmlBackend::startSession(bool emit_session_changed)
     if (emit_session_changed)
         prepareStartupPresentation(true);
 
+    if(managed_stream && !session_info.duid.isEmpty() && managed_remote_cancelled) {
+        retireManagedRemoteSession();
+        return;
+    }
     try {
         session->Start();
     } catch (const Exception &e) {
         if (window) {
             window->resetPlaceboQueue();
             window->requestOverlayUpdate();
+        }
+        if(managed_stream && !session_info.duid.isEmpty()) {
+            emit sessionError(tr("Stream failed"), tr("Failed to start remote stream"));
+            retireManagedRemoteSession();
+            return;
         }
         teardownSession();
         emit sessionChanged(nullptr);
@@ -937,6 +1084,21 @@ void QmlBackend::startSession(bool emit_session_changed)
 
 void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 {
+    const bool remote = !connect_info.duid.isEmpty();
+    const auto &mac = connect_info.expected_remote_mac;
+    const bool valid_remote = remote && connect_info.host.isEmpty() &&
+        connect_info.duid.size() == 64 &&
+        QByteArray::fromHex(connect_info.duid.toLatin1()).toHex() == connect_info.duid.toLatin1() &&
+        mac.size() == 6 && mac != QByteArray(6, '\0') && mac != QByteArray(6, '\xff') &&
+        !connect_info.psn_token.isEmpty() &&
+        QByteArray::fromBase64(connect_info.psn_account_id.toUtf8()).size() == CHIAKI_PSN_ACCOUNT_ID_SIZE;
+    if (managed_stream && (managedSessionRetiring() ||
+            connect_info.settings != settings || !chiaki_target_is_ps5(connect_info.target) ||
+            connect_info.auto_regist || (remote ? !valid_remote :
+                (connect_info.host.isEmpty() || !mac.isEmpty())))) {
+        emit error(tr("Stream failed"), tr("Invalid managed session"));
+        return;
+    }
     pending_recovered_frame.storeRelaxed(0);
 
     if (autoConnect()) {
@@ -950,6 +1112,11 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     }
 
     session_info = connect_info;
+    if(managed_stream) {
+        managed_psn_pending = false;
+        managed_remote_cancelled = false;
+        managed_remote_stop_requested = false;
+    }
     window->setStreamMaxFPS(connect_info.video_profile.max_fps);
     disable_zero_copy = !settings->GetUseZeroCopy();
     {
@@ -957,7 +1124,50 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         logged_hw_transfer_formats.clear();
         logged_hw_transfer_failures.clear();
     }
-    QStringList availableDecoders = settings_qml->availableDecoders();
+    const bool use_opengl_renderer =
+        window && window->runtimeRendererBackend()
+            == static_cast<int>(RenderBackend::OpenGL);
+
+    // Le codec doit suivre le backend effectif, meme lors
+    // d'un repli Vulkan -> OpenGL non persistant.
+    if (use_opengl_renderer &&
+            session_info.video_profile.codec == CHIAKI_CODEC_H265_HDR)
+    {
+        session_info.video_profile.codec = CHIAKI_CODEC_H265;
+        qCInfo(chiakiGui) << "OpenGL: using HEVC SDR for this session";
+    }
+
+    const ChiakiCodec effective_codec =
+        chiaki_target_is_ps5(session_info.target)
+            ? session_info.video_profile.codec
+            : CHIAKI_CODEC_H264;
+
+    const bool software_requested =
+        session_info.hw_decoder.isEmpty() ||
+        session_info.hw_decoder == "none";
+
+    if (software_requested)
+    {
+        session_info.hw_decoder.clear();
+        session_info.hw_device_ctx = nullptr;
+    }
+
+    QStringList availableDecoders;
+
+    for (const QString &name : settings_qml->availableDecoders())
+    {
+        if (name == "none" || name == "auto" ||
+            chiaki_ffmpeg_decoder_supports_hw_device(
+                effective_codec, name.toUtf8().constData()))
+        {
+            availableDecoders.append(name);
+        }
+        else
+        {
+            qCInfo(chiakiGui)
+                << "Skipping incompatible hardware decoder:" << name;
+        }
+    }
     if (!session_info.hw_decoder.isEmpty()
         && session_info.hw_decoder != "auto"
         && session_info.hw_decoder != "none"
@@ -966,8 +1176,9 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
                           << "is not currently available, falling back to auto";
         session_info.hw_decoder = "auto";
     }
-    bool use_opengl_renderer = window && window->runtimeRendererBackend() == static_cast<int>(RenderBackend::OpenGL);
-    bool prefer_cuda = window && window->nvidiaCard() && availableDecoders.contains("cuda");
+    // CUDA runtime availability is already checked by QmlSettings.
+    // Do not depend on GPU identification from the Vulkan renderer.
+    const bool prefer_cuda = availableDecoders.contains("cuda");
     auto fallbackVulkanDecoderForOpenGL = [&]() {
         if (!use_opengl_renderer || session_info.hw_decoder != "vulkan")
             return;
@@ -1093,14 +1304,49 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             qCInfo(chiakiGui) << "Falling back to software decoder";
     }
 
+    // Keep the existing primary decoder selection.
+    // Additional candidates are attempted only during decoder init.
+    session_info.hardware_decoder_fallbacks.clear();
+
+    if (!software_requested)
+    {
+        for (const QString &name : availableDecoders)
+        {
+            if (name == "none" || name == "auto" ||
+                name == "vulkan" ||
+                name == session_info.hw_decoder)
+                continue;
+
+            if (!session_info.hardware_decoder_fallbacks.contains(name))
+                session_info.hardware_decoder_fallbacks.append(name);
+        }
+    }
+
+    if (managed_stream) {
+        managed_controllers_active = true;
+        // Apply existing mappings before the session acquires its own references.
+        updateControllers();
+    }
     try {
         session = new StreamSession(session_info, this);
+        if(managed_stream) {
+            session_info.psn_token.clear();
+            session_info.psn_account_id.clear();
+        }
     } catch (const Exception &e) {
+        if(managed_stream) {
+            session_info.psn_token.clear();
+            session_info.psn_account_id.clear();
+        }
+        releaseManagedControllers();
         emit error(tr("Stream failed"), tr("Failed to initialize Stream Session: %1").arg(e.what()));
         return;
     }
 
-    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer]() {
+    const quint64 frame_generation = managed_frame_generation.loadAcquire();
+    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer, frame_generation]() {
+        if (managed_stream && managed_frame_generation.loadAcquire() != frame_generation)
+            return;
         ChiakiFfmpegDecoder *decoder = session->GetFfmpegDecoder();
         if (!decoder) {
             qCCritical(chiakiGui) << "Session has no FFmpeg decoder";
@@ -1134,17 +1380,42 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 
         const qint64 delivery_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         QmlMainWindow *target_window = window;
+        if (managed_stream) {
+            // Own the AVFrame even when a queued invocation is discarded.
+            struct OwnedFrame {
+                ChiakiFfmpegFrame value;
+                explicit OwnedFrame(const ChiakiFfmpegFrame &source) : value(source) {}
+                ~OwnedFrame() { av_frame_free(&value.frame); }
+            };
+            auto owned = std::make_shared<OwnedFrame>(frame);
+            QMetaObject::invokeMethod(managed_frame_context,
+                [this, target_window, owned, frame_generation, frames_lost, delivery_us]() {
+                    if (managed_frame_generation.loadAcquire() != frame_generation)
+                        return;
+                    // On the GUI thread: the controller owns the reveal decision,
+                    // including cancellation and stale-session protection.
+                    if (!target_window->isVisible())
+                        emit managedFramePrepared();
+                    if (!target_window->isVisible())
+                        return; // OwnedFrame releases the frame if reveal was refused.
+                    auto delivery = owned->value;
+                    owned->value.frame = nullptr;
+                    target_window->presentFrame(delivery, frames_lost, delivery_us);
+                }, Qt::QueuedConnection);
+            return;
+        }
         QMetaObject::invokeMethod(target_window, [target_window, frame, frames_lost, delivery_us]() mutable {
             target_window->presentFrame(frame, frames_lost, delivery_us);
         });
     });
 
     StreamSession *session_for_connections = session;
-    connect(session, &StreamSession::SessionQuit, this, [this, session_for_connections](ChiakiQuitReason reason, const QString &reason_str) {
-        if (session != session_for_connections)
+    connect(session, &StreamSession::SessionQuit, this, [this, session_for_connections, frame_generation](ChiakiQuitReason reason, const QString &reason_str) {
+        if ((managed_stream && managed_frame_generation.loadAcquire() != frame_generation) || session != session_for_connections)
             return;
 
-        if (chiaki_quit_reason_is_error(reason)) {
+        if (chiaki_quit_reason_is_error(reason) && !(managed_stream &&
+                !session_info.duid.isEmpty() && managed_remote_cancelled)) {
             QString m = tr("Chiaki Session has quit") + ":\n" + chiaki_quit_reason_string(reason);
             if (!reason_str.isEmpty())
                 m += "\n" + tr("Reason") + ": \"" + reason_str + "\"";
@@ -1159,6 +1430,10 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             logged_hw_transfer_failures.clear();
         }
 
+        if(managed_stream && !session_info.duid.isEmpty()) {
+            retireManagedRemoteSession();
+            return;
+        }
         teardownSession();
         emit sessionChanged(session);
 
@@ -1173,14 +1448,18 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 #endif
     });
 
-    connect(session, &StreamSession::LoginPINRequested, this, [this, connect_info](bool incorrect) {
-        if (!connect_info.initial_login_pin.isEmpty() && incorrect == false)
-            session->SetLoginPIN(connect_info.initial_login_pin);
+    connect(session, &StreamSession::LoginPINRequested, this, [this, initial_pin = connect_info.initial_login_pin, frame_generation](bool incorrect) {
+        if (managed_stream && (managed_frame_generation.loadAcquire() != frame_generation || !session))
+            return;
+        if (!initial_pin.isEmpty() && incorrect == false)
+            session->SetLoginPIN(initial_pin);
         else
             emit sessionPinDialogRequested();
     });
 
-    connect(session, &StreamSession::DataHolepunchProgress, this, [this](bool finished) {
+    connect(session, &StreamSession::DataHolepunchProgress, this, [this, session_for_connections, frame_generation](bool finished) {
+        if(managed_stream && (managed_frame_generation.loadAcquire() != frame_generation || session != session_for_connections))
+            return;
         if(finished)
         {
             setConnectState(PsnConnectState::DataConnectionFinished);
@@ -1189,7 +1468,10 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             setConnectState(PsnConnectState::DataConnectionStart);
     });
 
-    connect(session, &StreamSession::NicknameReceived, this, &QmlBackend::checkNickname);
+    connect(session, &StreamSession::NicknameReceived, this, [this, frame_generation](QString nickname) {
+        if (!managed_stream || managed_frame_generation.loadAcquire() == frame_generation)
+            checkNickname(nickname);
+    });
 
     const QPointer<Settings> auto_registration_settings(settings);
     const QPointer<StreamSession> auto_registration_session(session);
@@ -1204,8 +1486,8 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             finishAutoRegister(host);
         });
 
-    connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections]() {
-        if (session != session_for_connections)
+    connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections, frame_generation]() {
+        if ((managed_stream && managed_frame_generation.loadAcquire() != frame_generation) || session != session_for_connections)
             return;
 
         if (session_for_connections->IsConnected())
@@ -1231,6 +1513,11 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     else
     {
         setDiscoveryEnabled(false);
+        if(managed_stream) {
+            managed_psn_pending = true;
+            emit psnConnect(session, session_info.duid, true);
+            return;
+        }
         emit showPsnView();
         if(session_info.auto_regist)
             setConnectState(PsnConnectState::RegisteringConsole);
@@ -1244,6 +1531,15 @@ bool QmlBackend::closeRequested()
 {
     if (!session)
         return true;
+
+    if (managed_stream) {
+        // Never put the console to sleep implicitly when the window is closed.
+        if (session->IsConnected())
+            emit sessionStopDialogRequested();
+        else
+            stopSession(false);
+        return false;
+    }
 
     bool stop = true;
     if (session->IsConnected()) {
@@ -1509,6 +1805,8 @@ void QmlBackend::autoRegister()
 
 void QmlBackend::finishAutoRegister(const ChiakiRegisteredHost &host)
 {
+    if(managed_stream)
+        return;
     QString nickname(host.server_nickname);
     if(!regist_dialog_server.discovery_host.ps5 && regist_dialog_server.discovery_host.host_name != nickname)
     {
@@ -1569,6 +1867,9 @@ void QmlBackend::setWebEngineHints(QQuickWebEngineProfile *profile)
 
 void QmlBackend::connectToHost(int index, QString nickname)
 {
+    if (managed_stream)
+        return;
+
     window->setWindowAdjustable(false);
     auto server = displayServerAt(index);
     if (!server.valid)
@@ -1694,6 +1995,29 @@ void QmlBackend::stopSession(bool sleep)
 {
     if (!session)
         return;
+
+    if (managed_stream) {
+        if(!session_info.duid.isEmpty()) {
+            if(managed_remote_cleaning || managed_remote_cancelled)
+                return;
+            managed_remote_cancelled = true;
+            if (sleep && session->IsConnected())
+                session->GoToBed();
+            session->CancelPsnConnection(false);
+            // Do not stop or destroy a session whose negotiation worker is active.
+            // Its result callback will retire it without ever starting the stream.
+            if(managed_psn_pending)
+                return;
+            auto *stopping = session;
+            managed_remote_stop_requested = true;
+            managed_remote_stop = QtConcurrent::run([stopping] { stopping->Stop(); });
+            return;
+        }
+        if (sleep)
+            session->GoToBed();
+        session->Stop();
+        return;
+    }
 
     if (!session_info.nickname.isEmpty())
     {
@@ -1921,6 +2245,8 @@ void QmlBackend::updateStreamShortcut()
 
 void QmlBackend::updateControllers()
 {
+    if (managed_stream && !managed_controllers_active)
+        return;
     bool changed = false;
     QMap<QString,QString> controller_mappings = settings->GetControllerMappings();
     for (auto it = controllers.begin(); it != controllers.end();) {
@@ -2411,7 +2737,7 @@ void QmlBackend::updateDiscoveryHosts()
 
 void QmlBackend::prepareStartupPresentation(bool present_warmup)
 {
-    if (!window)
+    if (!window || (managed_stream && !window->isVisible()))
         return;
 
     const auto &connect_info = session_info;
@@ -2423,7 +2749,9 @@ void QmlBackend::prepareStartupPresentation(bool present_warmup)
 
 void QmlBackend::applyStartupWindowSizing()
 {
-    if (!window)
+    // Managed streaming uses the selected display geometry, not the video profile
+    // dimensions or geometry saved by standalone Chiaki.
+    if (!window || managed_stream)
         return;
 
     const auto &connect_info = session_info;
@@ -2602,6 +2930,9 @@ void QmlBackend::initPsnAuth(const QUrl &url, const QJSValue &callback)
 
 void QmlBackend::refreshAuth()
 {
+    if (managed_stream)
+        return;
+
     PSNToken *psnToken = new PSNToken(settings, this);
     connect(psnToken, &PSNToken::PSNTokenError, this, [this](const QString &error) {
         qCWarning(chiakiGui) << "Could not refresh token. Automatic PSN Connection Unavailable!" << error;
@@ -2618,6 +2949,9 @@ void QmlBackend::refreshAuth()
 
 void QmlBackend::updatePsnHosts()
 {
+    if (managed_stream)
+        return;
+
     if(updating_psn_hosts)
     {
         qCInfo(chiakiGui) << "Already updating psn hosts, skipping...";
@@ -2690,6 +3024,9 @@ void QmlBackend::updatePsnHostsThread()
 
 void QmlBackend::refreshPsnToken()
 {
+    if (managed_stream)
+        return;
+
     QString expiry_s = settings->GetPsnAuthTokenExpiry();
     QString refresh = settings->GetPsnRefreshToken();
     if(expiry_s.isEmpty() || refresh.isEmpty())

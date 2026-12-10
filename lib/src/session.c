@@ -24,6 +24,7 @@
 #endif
 
 #include "utils.h"
+#include "gamehub_remote_identity.h"
 
 
 #define SESSION_PORT					9295
@@ -299,7 +300,18 @@ CHIAKI_EXPORT void chiaki_session_fini(ChiakiSession *session)
 	chiaki_stop_pipe_fini(&session->stop_pipe);
 	chiaki_cond_fini(&session->state_cond);
 	chiaki_mutex_fini(&session->state_mutex);
-	freeaddrinfo(session->connect_info.host_addrinfos);
+	if(session->connect_info.host_addrinfos)
+		freeaddrinfo(session->connect_info.host_addrinfos);
+}
+
+CHIAKI_EXPORT ChiakiErrorCode chiaki_session_require_remote_mac(ChiakiSession *session, const uint8_t mac[6])
+{
+	if(!session || !session->holepunch_session || !session->connect_info.ps5 ||
+			session->auto_regist || session->require_remote_mac || !gamehub_remote_mac_valid(mac))
+		return CHIAKI_ERR_INVALID_DATA;
+	memcpy(session->expected_remote_mac, mac, sizeof(session->expected_remote_mac));
+	session->require_remote_mac = true;
+	return CHIAKI_ERR_SUCCESS;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_start(ChiakiSession *session)
@@ -422,7 +434,8 @@ static bool session_check_state_pred_regist(void *user)
 	ChiakiSession *session = user;
 	return session->should_stop
 		|| session->ctrl_failed
-		|| session->psn_regist_succeeded;
+		|| session->psn_regist_succeeded
+		|| session->quit_reason == CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
 }
 
 #define ENABLE_SENKUSHA
@@ -454,14 +467,15 @@ static void *session_thread_func(void *arg)
 		if(!session->rudp)
 		{
 			CHIAKI_LOGE(session->log, "Initializing rudp failed");
-			CHECK_STOP(quit);
+			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+			QUIT(quit);
 		}
 	}
 	// PSN Connection
 	if(session->rudp)
 	{
 		ChiakiRegist regist;
-		ChiakiRegistInfo info;
+		ChiakiRegistInfo info = { 0 };
 		ChiakiHolepunchRegistInfo hinfo = chiaki_get_regist_info(session->holepunch_session);
 		info.holepunch_info = &hinfo;
 		info.host = NULL;
@@ -472,11 +486,31 @@ static void *session_thread_func(void *arg)
 		memcpy(info.psn_account_id, session->connect_info.psn_account_id, CHIAKI_PSN_ACCOUNT_ID_SIZE);
 		info.rudp = session->rudp;
 		info.target = session->connect_info.ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10;
-		chiaki_regist_start(&regist, session->log, &info, regist_cb, session);
-		chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, 10000, session_check_state_pred_regist, session);
+		ChiakiErrorCode regist_err = chiaki_regist_start(&regist, session->log, &info, regist_cb, session);
+		if(regist_err != CHIAKI_ERR_SUCCESS)
+		{
+			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+			QUIT(quit);
+		}
+		regist_err = chiaki_cond_timedwait_pred(&session->state_cond, &session->state_mutex, 10000, session_check_state_pred_regist, session);
+		// Close the acceptance window before releasing the mutex. Late success
+		// after a timeout must not make an unsuccessful registration usable.
+		if(!session->should_stop && (regist_err != CHIAKI_ERR_SUCCESS ||
+				!session->psn_regist_succeeded || session->ctrl_failed))
+			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+		// The registration callback also needs state_mutex. Never join it
+		// while holding the mutex, including on timeout and cancellation.
+		chiaki_mutex_unlock(&session->state_mutex);
 		chiaki_regist_stop(&regist);
 		chiaki_regist_fini(&regist);
+		chiaki_mutex_lock(&session->state_mutex);
 		CHECK_STOP(quit);
+		if(session->quit_reason == CHIAKI_QUIT_REASON_PSN_REGIST_FAILED ||
+				!session->psn_regist_succeeded)
+		{
+			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+			QUIT(quit);
+		}
 	}
 	if(session->auto_regist)
 	{
@@ -568,23 +602,31 @@ static void *session_thread_func(void *arg)
 	chiaki_socket_t *data_sock = NULL;
 	if(session->rudp)
 	{
-		ChiakiErrorCode err = holepunch_session_create_offer(session->holepunch_session);
-		if (err != CHIAKI_ERR_SUCCESS)
-		{
-			CHIAKI_LOGE(session->log, "!! Failed to create offer msg for data connection");
-			CHECK_STOP(quit_ctrl);
-		}
+        chiaki_mutex_unlock(&session->state_mutex);
+        ChiakiErrorCode err = holepunch_session_create_offer(session->holepunch_session);
+        chiaki_mutex_lock(&session->state_mutex);
+        CHECK_STOP(quit_ctrl);
+        if (err != CHIAKI_ERR_SUCCESS)
+        {
+            CHIAKI_LOGE(session->log, "!! Failed to create offer msg for data connection");
+            session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+            QUIT(quit_ctrl);
+        }
 		CHIAKI_LOGI(session->log, "Punching hole for data connection");
 		ChiakiEvent event_start = { 0 };
 		event_start.type = CHIAKI_EVENT_HOLEPUNCH;
 		event_start.data_holepunch.finished = false;
 		chiaki_session_send_event(session, &event_start);
-		err = chiaki_holepunch_session_punch_hole(session->holepunch_session, CHIAKI_HOLEPUNCH_PORT_TYPE_DATA);
-		if (err != CHIAKI_ERR_SUCCESS)
-		{
-			CHIAKI_LOGE(session->log, "!! Failed to punch hole for data connection.");
-			QUIT(quit_ctrl);
-		}
+        chiaki_mutex_unlock(&session->state_mutex);
+        err = chiaki_holepunch_session_punch_hole(session->holepunch_session, CHIAKI_HOLEPUNCH_PORT_TYPE_DATA);
+        chiaki_mutex_lock(&session->state_mutex);
+        CHECK_STOP(quit_ctrl);
+        if (err != CHIAKI_ERR_SUCCESS)
+        {
+            CHIAKI_LOGE(session->log, "!! Failed to punch hole for data connection.");
+            session->quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
+            QUIT(quit_ctrl);
+        }
 		CHIAKI_LOGI(session->log, ">> Punched hole for data connection!");
 		data_sock = chiaki_get_holepunch_sock(session->holepunch_session, CHIAKI_HOLEPUNCH_PORT_TYPE_DATA);
 		ChiakiEvent event_finish = { 0 };
@@ -1105,49 +1147,51 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
 static void regist_cb(ChiakiRegistEvent *event, void *user)
 {
 	ChiakiSession *session = user;
+	ChiakiEvent notification = { 0 };
+	bool notify = false;
+	chiaki_mutex_lock(&session->state_mutex);
+	if(session->should_stop || session->psn_regist_succeeded ||
+			session->quit_reason == CHIAKI_QUIT_REASON_PSN_REGIST_FAILED)
+	{
+		chiaki_mutex_unlock(&session->state_mutex);
+		return;
+	}
 	switch(event->type)
 	{
 		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_SUCCESS:
+			if(!gamehub_apply_remote_registration(session, event->registered_host))
+			{
+				CHIAKI_LOGE(session->log, "Remote console identity rejected");
+				session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
+				break;
+			}
 			CHIAKI_LOGI(session->log, "Console successfully registered for Remote Play.");
 			if(session->auto_regist)
 			{
-				ChiakiEvent event_auto_regist = { 0 };
-				event_auto_regist.type = CHIAKI_EVENT_REGIST;
-				memcpy(&event_auto_regist.host, event->registered_host, sizeof(ChiakiRegisteredHost));
-				chiaki_session_send_event(session, &event_auto_regist);
+				notification.type = CHIAKI_EVENT_REGIST;
+				memcpy(&notification.host, event->registered_host, sizeof(ChiakiRegisteredHost));
+				notify = true;
 			}
-			memcpy(session->connect_info.morning, event->registered_host->rp_key, sizeof(session->connect_info.morning));
-			memcpy(session->connect_info.regist_key, event->registered_host->rp_regist_key, sizeof(session->connect_info.regist_key));
-			if(!session->connect_info.ps5 && !session->auto_regist)
+			else if(!session->connect_info.ps5)
 			{
-				ChiakiEvent event_start = { 0 };
-				event_start.type = CHIAKI_EVENT_NICKNAME_RECEIVED;
-				memcpy(event_start.server_nickname, event->registered_host->server_nickname, sizeof(event->registered_host->server_nickname));
-				chiaki_session_send_event(session, &event_start);
+				notification.type = CHIAKI_EVENT_NICKNAME_RECEIVED;
+				memcpy(notification.server_nickname, event->registered_host->server_nickname, sizeof(event->registered_host->server_nickname));
+				notify = true;
 			}
-			chiaki_mutex_lock(&session->state_mutex); 
 			session->psn_regist_succeeded = true;
-			chiaki_mutex_unlock(&session->state_mutex);
-			chiaki_cond_signal(&session->state_cond);
 			break;
 		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_CANCELED:
-			CHIAKI_LOGI(session->log, "PSN regist was canceled, exiting...");
-			chiaki_mutex_lock(&session->state_mutex);
-			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
-			session->should_stop = true;
-			chiaki_mutex_unlock(&session->state_mutex);
-			chiaki_cond_signal(&session->state_cond);
-			break;
 		case CHIAKI_REGIST_EVENT_TYPE_FINISHED_FAILED:
-			CHIAKI_LOGI(session->log, "PSN regist failed, exiting...");
-			chiaki_mutex_lock(&session->state_mutex);
+			CHIAKI_LOGI(session->log, "PSN registration did not complete");
 			session->quit_reason = CHIAKI_QUIT_REASON_PSN_REGIST_FAILED;
-			session->should_stop = true;
-			chiaki_mutex_unlock(&session->state_mutex);
-			chiaki_cond_signal(&session->state_cond);
+			break;
 		default:
 			break;
 	}
+	chiaki_mutex_unlock(&session->state_mutex);
+	chiaki_cond_signal(&session->state_cond);
+	if(notify)
+		chiaki_session_send_event(session, &notification);
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_goto_bed(ChiakiSession *session)

@@ -1,3 +1,4 @@
+#include <chiaki/ffmpegdecoder.h>
 #include <qmlbackend.h>
 #include "qmlsettings.h"
 #include "sessionlog.h"
@@ -19,26 +20,17 @@ extern "C" {
 #include <SDL.h>
 }
 
-static bool codecSupportsHwDevice(enum AVCodecID codec_id, AVHWDeviceType type)
-{
-    const AVCodec *codec = avcodec_find_decoder(codec_id);
-    if (!codec)
-        return false;
-
-    for (int i = 0;; i++) {
-        const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i);
-        if (!config)
-            return false;
-        if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && config->device_type == type)
-            return true;
-    }
-}
-
 static bool hwDecoderRuntimeAvailable(const QString &name)
 {
     const QByteArray name_utf8 = name.toUtf8();
     const AVHWDeviceType type = av_hwdevice_find_type_by_name(name_utf8.constData());
     if (type == AV_HWDEVICE_TYPE_NONE)
+        return false;
+
+    if (!chiaki_ffmpeg_decoder_supports_hw_device(
+            CHIAKI_CODEC_H264, name_utf8.constData())
+        && !chiaki_ffmpeg_decoder_supports_hw_device(
+            CHIAKI_CODEC_H265, name_utf8.constData()))
         return false;
 
     // CUDA can be compiled into FFmpeg even when the runtime driver/device is unusable,
@@ -50,8 +42,8 @@ static bool hwDecoderRuntimeAvailable(const QString &name)
             av_buffer_unref(&hw_device_ctx);
         if (err < 0)
             return false;
-        return codecSupportsHwDevice(AV_CODEC_ID_H264, type)
-            && codecSupportsHwDevice(AV_CODEC_ID_HEVC, type);
+        // The actual session codec is checked separately by QmlBackend.
+        return true;
     }
 
     return true;

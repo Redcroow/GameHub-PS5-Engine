@@ -3,8 +3,12 @@ import QtQuick.Layouts
 import QtQuick.Controls
 import QtQuick.Controls.Material
 
+import "controls" as GameHubControls
+
 Item {
     id: dialog
+
+    property bool gameHubStyle: false
     property alias header: headerLabel.text
     property alias title: titleLabel.text
     property alias buttonText: okButton.text
@@ -20,7 +24,10 @@ Item {
         root.closeDialog();
     }
 
-    Keys.onEscapePressed: close()
+    Keys.onEscapePressed: function(event) {
+        if (!root.managedStreamSettingsActive || !event.isAutoRepeat)
+            close();
+    }
 
     Keys.onMenuPressed: {
         if (okButton.enabled)
@@ -49,6 +56,18 @@ Item {
         }
     }
 
+    Loader {
+        anchors.fill: parent
+        active: dialog.gameHubStyle
+
+        sourceComponent: Component {
+            GameHubControls.GameHubOverlaySurface {
+                horizontalMargin: 0
+                verticalMargin: 0
+            }
+        }
+    }
+
     ToolBar {
         id: toolBar
         anchors {
@@ -57,6 +76,21 @@ Item {
             right: parent.right
         }
         height: 80
+
+        Rectangle {
+            anchors.fill: parent
+            visible: dialog.gameHubStyle
+            color: "#101825"
+
+            Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+
+                height: 1
+                color: "#344456"
+            }
+        }
 
         RowLayout {
             anchors {
@@ -69,7 +103,7 @@ Item {
                 Layout.fillHeight: true
                 Layout.preferredWidth: 100
                 flat: true
-                text: "❮"
+                text: dialog.gameHubStyle ? "←" : "❮"
                 focusPolicy: Qt.NoFocus
                 Material.roundedScale: Material.SmallScale
                 onClicked: {
@@ -95,27 +129,85 @@ Item {
             }
         }
 
+        Rectangle {
+            visible: dialog.gameHubStyle
+
+            anchors.right: titleLabel.left
+            anchors.rightMargin: 10
+            anchors.verticalCenter: titleLabel.verticalCenter
+
+            width: 3
+            height: 24
+            radius: 1.5
+            color: "#22d3ee"
+        }
+
         Label {
             id: titleLabel
-            anchors.centerIn: parent
+
+            anchors.verticalCenter: parent.verticalCenter
+
+            anchors.horizontalCenter: dialog.gameHubStyle
+                ? undefined : parent.horizontalCenter
+
+            anchors.left: dialog.gameHubStyle
+                ? parent.left : undefined
+
+            anchors.leftMargin: dialog.gameHubStyle ? 130 : 0
+
             horizontalAlignment: Qt.AlignHCenter
             verticalAlignment: Qt.AlignVCenter
+
             font.bold: true
             font.pixelSize: 26
+
+            states: State {
+                name: "gameHub"
+                when: dialog.gameHubStyle
+
+                PropertyChanges {
+                    target: titleLabel
+                    color: "#f1f5f9"
+                    font.pixelSize: 20
+                    font.letterSpacing: 1
+                }
+            }
         }
 
         Label {
             id: headerLabel
             anchors {
-                top: parent.top
+                top: dialog.gameHubStyle ? undefined : parent.top
                 left: titleLabel.right
                 right: parent.right
                 verticalCenter: parent.verticalCenter
+
+                leftMargin: dialog.gameHubStyle ? 16 : 0
+                rightMargin: dialog.gameHubStyle ? 20 : 0
             }
-            horizontalAlignment: Qt.AlignHCenter
+
+            horizontalAlignment: dialog.gameHubStyle
+                ? Qt.AlignRight : Qt.AlignHCenter
+
             verticalAlignment: Qt.AlignVCenter
+
+            elide: dialog.gameHubStyle
+                ? Text.ElideRight : Text.ElideNone
+
             font.bold: true
             font.pixelSize: 14
+
+            states: State {
+                name: "gameHub"
+                when: dialog.gameHubStyle
+
+                PropertyChanges {
+                    target: headerLabel
+                    color: "#94a3b8"
+                    font.pixelSize: 12
+                    font.bold: false
+                }
+            }
         }
     }
 

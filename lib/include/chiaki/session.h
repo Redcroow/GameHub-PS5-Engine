@@ -265,6 +265,9 @@ typedef struct chiaki_session_t
 	bool ctrl_first_heartbeat_received;
 	bool login_pin_entered;
 	bool psn_regist_succeeded;
+	// Optional identity constraint installed before starting a PSN session.
+	bool require_remote_mac;
+	uint8_t expected_remote_mac[6];
 	bool stream_connection_switch_received;
 	uint8_t *login_pin;
 	size_t login_pin_size;
@@ -282,6 +285,11 @@ typedef struct chiaki_session_t
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, ChiakiConnectInfo *connect_info, ChiakiLog *log);
 CHIAKI_EXPORT void chiaki_session_fini(ChiakiSession *session);
+/** Require the registered PS5 MAC during remote registration. Call only after
+ * successful chiaki_session_init and before chiaki_session_start. A constraint
+ * cannot be replaced or disabled on the same session. */
+CHIAKI_EXPORT ChiakiErrorCode chiaki_session_require_remote_mac(ChiakiSession *session, const uint8_t mac[6]);
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_start(ChiakiSession *session);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_stop(ChiakiSession *session);
 CHIAKI_EXPORT ChiakiErrorCode chiaki_session_join(ChiakiSession *session);

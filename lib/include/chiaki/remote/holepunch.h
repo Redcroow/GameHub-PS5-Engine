@@ -303,6 +303,15 @@ CHIAKI_EXPORT void chiaki_holepunch_main_thread_cancel(
 */
 CHIAKI_EXPORT void chiaki_holepunch_session_fini(ChiakiHolepunchSession session);
 
+/** End network activity and release PSN/UPnP resources, without freeing the
+ * session object. Call only after all negotiation/streaming callers have joined.
+ * Idempotent; fini subsequently releases the remaining local resources. */
+CHIAKI_EXPORT void chiaki_holepunch_session_disconnect(ChiakiHolepunchSession session);
+
+/** Release sockets when the streaming session has never been started. No
+ * other caller may own or use these sockets. Call after negotiation joined. */
+CHIAKI_EXPORT void chiaki_holepunch_session_abandon_sockets(ChiakiHolepunchSession session);
+
 #ifdef __cplusplus
 }
 #endif

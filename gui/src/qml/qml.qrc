@@ -5,6 +5,8 @@
     <file>MainView.qml</file>
     <file>StreamView.qml</file>
     <file>StreamMenuWindow.qml</file>
+    <file>GameHubStreamMenu.qml</file>
+    <file>GameHubSessionStopContent.qml</file>
     <file>ConfirmDialog.qml</file>
     <file>RemindDialog.qml</file>
     <file>DialogView.qml</file>
@@ -28,5 +30,10 @@
     <file>controls/RadioButton.qml</file>
     <file>controls/Slider.qml</file>
     <file>controls/TextField.qml</file>
+    <file>controls/GameHubOverlaySurface.qml</file>
+    <file>controls/GameHubOverlayButton.qml</file>
+    <file>controls/GameHubSettingsTab.qml</file>
+    <file>controls/GameHubSettingsComboBox.qml</file>
+    <file>controls/GameHubSettingsSlider.qml</file>
   </qresource>
 </RCC>

@@ -73,6 +73,7 @@
 
 #include "../utils.h"
 #include "stun.h"
+#include "gamehub_remote_wait.h"
 
 #define UUIDV4_STR_LEN 37
 #define SECOND_US 1000000L
@@ -339,6 +340,7 @@ typedef struct session_t
     UPNPGatewayStatus gw_status;
     ChiakiThread upnp_thread;
     bool upnp_thread_running;
+    bool upnp_thread_created;
 
     uint8_t data1[16];
     uint8_t data2[16];
@@ -464,6 +466,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_list_devices(
     ChiakiHolepunchDeviceInfo **devices, size_t *device_count,
     ChiakiLog *log)
 {
+    if(!devices || !device_count || !psn_oauth2_token)
+        return CHIAKI_ERR_INVALID_DATA;
+    *devices = NULL;
+    *device_count = 0;
     CURL *curl = curl_easy_init();
     if(!curl)
     {
@@ -546,6 +552,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_list_devices(
     if(!tok)
     {
         CHIAKI_LOGE(log, "Couldn't create new json tokener");
+        err = CHIAKI_ERR_MEMORY;
         goto cleanup;
     }
     json_object *json = json_tokener_parse_ex(tok, response_data.data, response_data.size);
@@ -571,16 +578,24 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_list_devices(
     CHIAKI_LOGV(log, console_type == CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 ? "PS5 devices: ": "PS4 devices: ");
     CHIAKI_LOGV(log, "chiaki_holepunch_list_devices: Device list retrieved.");
     size_t num_clients = json_object_array_length(clients);
-    *devices = malloc(sizeof(ChiakiHolepunchDeviceInfo) * num_clients);
+    if(num_clients > 128)
+    {
+        err = CHIAKI_ERR_INVALID_DATA;
+        goto cleanup_json;
+    }
+    if(num_clients == 0)
+        goto cleanup_json;
+    *devices = calloc(num_clients, sizeof(ChiakiHolepunchDeviceInfo));
     if(!(*devices))
     {
         CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Memory could not be allocated for %zu devices", num_clients);
-        return CHIAKI_ERR_MEMORY;
+        err = CHIAKI_ERR_MEMORY;
+        goto cleanup_json;
     }
     *device_count = num_clients;
     for (size_t i = 0; i < num_clients; i++)
     {
-        ChiakiHolepunchDeviceInfo device;
+        ChiakiHolepunchDeviceInfo device = {0};
         device.type = console_type;
 
         json_object *client = json_object_array_get_idx(clients, i);
@@ -596,12 +611,18 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_list_devices(
             err = CHIAKI_ERR_UNKNOWN;
             goto cleanup_devices;
         }
+        if(json_object_get_string_len(duid) != (int)(sizeof(device.device_uid) * 2) ||
+           strlen(json_object_get_string(duid)) != sizeof(device.device_uid) * 2)
+        {
+            err = CHIAKI_ERR_INVALID_DATA;
+            goto cleanup_devices;
+        }
         err = hex_to_bytes(json_object_get_string(duid), device.device_uid, sizeof(device.device_uid));
         if(err != CHIAKI_ERR_SUCCESS)
         {
             CHIAKI_LOGE(log, "chiaki_holepunch_list_devices: Could not convert duid to bytes");
             err = CHIAKI_ERR_UNKNOWN;
-            goto cleanup_json;
+            goto cleanup_devices;
         }
 
         json_object *device_json;
@@ -659,7 +680,10 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_list_devices(
 
 cleanup_devices:
 if (err != CHIAKI_ERR_SUCCESS)
+{
     chiaki_holepunch_free_device_list(devices);
+    *device_count = 0;
+}
 cleanup_json:
     json_object_put(json);
 cleanup_json_tokener:
@@ -750,10 +774,16 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_generate_client_device_uid(
 CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     const char* psn_oauth2_token, ChiakiLog *log)
 {
-    Session *session = malloc(sizeof(Session));
+    if(!psn_oauth2_token || !*psn_oauth2_token)
+        return NULL;
+    Session *session = calloc(1, sizeof(Session));
     if(!session)
         return NULL;
-    make_oauth2_header(&session->oauth_header, psn_oauth2_token);
+    if(make_oauth2_header(&session->oauth_header, psn_oauth2_token) != CHIAKI_ERR_SUCCESS)
+    {
+        free(session);
+        return NULL;
+    }
     session->session_id_header = NULL;
     session->log = log;
 
@@ -762,6 +792,7 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     session->ws_notification_queue = createNq();
     if(!session->ws_notification_queue)
     {
+        free(session->oauth_header);
         free(session);
         return NULL;
     }
@@ -789,9 +820,10 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
     session->port_guessing_socks = RANDOM_ALLOCATION_SOCKS_NUMBER;
     session->num_stun_servers = 0;
     session->num_stun_servers_ipv6 = 0;
-    session->gw.data = NULL;
+    memset(&session->gw, 0, sizeof(session->gw));
     session->gw_status = GATEWAY_STATUS_UNKNOWN;
     session->upnp_thread_running = false;
+    session->upnp_thread_created = false;
 
     ChiakiErrorCode err;
     err = chiaki_mutex_init(&session->notif_mutex, false);
@@ -833,85 +865,103 @@ CHIAKI_EXPORT Session* chiaki_holepunch_session_init(
 
 #define UPNP_DISCOVER_TIMEOUT_MS 7000
 
+static void free_gateway_info(UPNPGatewayInfo *info)
+{
+    if(info->urls)
+        FreeUPNPUrls(info->urls);
+    free(info->urls);
+    free(info->data);
+    info->urls = NULL;
+    info->data = NULL;
+}
+
 static void *upnp_discover_thread_func(void *arg)
 {
-    Session *session = (Session *)arg;
-    ChiakiErrorCode err = upnp_get_gateway_info(session->log, &session->gw);
+    Session *session = arg;
+    // The worker owns its result until it is published. A timed-out
+    // discovery must not change the gateway while offers are being built.
+    UPNPGatewayInfo result = {0};
+    result.data = calloc(1, sizeof(struct IGDdatas));
+    result.urls = calloc(1, sizeof(struct UPNPUrls));
+    ChiakiErrorCode err = CHIAKI_ERR_MEMORY;
+    if(result.data && result.urls)
+        err = upnp_get_gateway_info(session->log, &result);
 
     chiaki_mutex_lock(&session->state_mutex);
-    if (err == CHIAKI_ERR_SUCCESS)
-        session->gw_status = GATEWAY_STATUS_FOUND;
-    else
+    if(session->gw_status == GATEWAY_STATUS_UNKNOWN)
     {
-        session->gw_status = GATEWAY_STATUS_NOT_FOUND;
-        free(session->gw.data);
-        session->gw.data = NULL;
-        free(session->gw.urls);
-        session->gw.urls = NULL;
+        if(err == CHIAKI_ERR_SUCCESS)
+        {
+            session->gw = result;
+            result.data = NULL;
+            result.urls = NULL;
+            session->gw_status = GATEWAY_STATUS_FOUND;
+        }
+        else
+            session->gw_status = GATEWAY_STATUS_NOT_FOUND;
     }
     session->upnp_thread_running = false;
     chiaki_cond_signal(&session->state_cond);
     chiaki_mutex_unlock(&session->state_mutex);
+    free_gateway_info(&result);
     return NULL;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_upnp_discover(Session *session)
 {
-    session->gw.data = calloc(1, sizeof(struct IGDdatas));
-    if(!session->gw.data)
-    {
-        return CHIAKI_ERR_MEMORY;
-    }
-    session->gw.urls = calloc(1, sizeof(struct UPNPUrls));
-    if(!session->gw.urls)
-    {
-        free(session->gw.data);
-        return CHIAKI_ERR_MEMORY;
-    }
-
+    if(session->upnp_thread_created || session->gw_status != GATEWAY_STATUS_UNKNOWN)
+        return CHIAKI_ERR_SUCCESS;
     session->upnp_thread_running = true;
     ChiakiErrorCode err = chiaki_thread_create(&session->upnp_thread, upnp_discover_thread_func, session);
     if(err != CHIAKI_ERR_SUCCESS)
     {
-        CHIAKI_LOGE(session->log, "Failed to create UPnP discovery thread, falling back to synchronous");
+        // Optional discovery: use STUN instead of blocking synchronously.
         session->upnp_thread_running = false;
-        err = upnp_get_gateway_info(session->log, &session->gw);
-        if (err == CHIAKI_ERR_SUCCESS)
-            session->gw_status = GATEWAY_STATUS_FOUND;
-        else
-        {
-            session->gw_status = GATEWAY_STATUS_NOT_FOUND;
-            free(session->gw.data);
-            session->gw.data = NULL;
-            free(session->gw.urls);
-            session->gw.urls = NULL;
-        }
-        return CHIAKI_ERR_SUCCESS;
-    }
-
-    chiaki_mutex_lock(&session->state_mutex);
-    while(session->upnp_thread_running)
-    {
-        err = chiaki_cond_timedwait(&session->state_cond, &session->state_mutex, UPNP_DISCOVER_TIMEOUT_MS);
-        if(err == CHIAKI_ERR_TIMEOUT)
-            break;
-    }
-
-    if(session->upnp_thread_running)
-    {
-        chiaki_mutex_unlock(&session->state_mutex);
-        CHIAKI_LOGW(session->log, "UPnP discovery timed out after %d ms, skipping", UPNP_DISCOVER_TIMEOUT_MS);
         session->gw_status = GATEWAY_STATUS_NOT_FOUND;
         return CHIAKI_ERR_SUCCESS;
     }
-    chiaki_mutex_unlock(&session->state_mutex);
+    session->upnp_thread_created = true;
 
+    const uint64_t deadline = chiaki_time_now_monotonic_ms() + UPNP_DISCOVER_TIMEOUT_MS;
+    chiaki_mutex_lock(&session->state_mutex);
+    while(session->upnp_thread_running)
+    {
+        const uint64_t remaining = gamehub_remote_remaining_ms(deadline, chiaki_time_now_monotonic_ms());
+        if(!remaining)
+            break;
+        err = chiaki_cond_timedwait(&session->state_cond, &session->state_mutex, remaining);
+        if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_TIMEOUT)
+            break;
+    }
+    const bool running = session->upnp_thread_running;
+    if(running)
+        session->gw_status = GATEWAY_STATUS_NOT_FOUND;
+    chiaki_mutex_unlock(&session->state_mutex);
+    if(running)
+    {
+        CHIAKI_LOGW(session->log, "UPnP discovery did not complete, using STUN");
+        // fini will join even if the worker has finished in the meantime.
+        return CHIAKI_ERR_SUCCESS;
+    }
     chiaki_thread_join(&session->upnp_thread, NULL);
+    session->upnp_thread_created = false;
     return CHIAKI_ERR_SUCCESS;
+}
+
+// Consume cancellation on the negotiation thread only.
+static bool take_main_cancel(Session *session)
+{
+    chiaki_mutex_lock(&session->stop_mutex);
+    const bool canceled = session->main_should_stop;
+    session->main_should_stop = false;
+    chiaki_mutex_unlock(&session->stop_mutex);
+    return canceled;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
 {
+    if(take_main_cancel(session))
+        return CHIAKI_ERR_CANCELED;
     ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
     if(session->ws_fqdn_override)
     {
@@ -946,47 +996,37 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
     chiaki_thread_set_name(&session->ws_thread, "Chiaki Holepunch WS");
     CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: Created websocket thread");
 
+    const uint64_t ws_deadline = chiaki_time_now_monotonic_ms() + SESSION_CREATION_TIMEOUT_SEC * 1000;
     chiaki_mutex_lock(&session->state_mutex);
-    bool ws_wait_timed_out = false;
     while (!(session->state & (SESSION_STATE_WS_OPEN | SESSION_STATE_WS_FAILED)))
     {
-        CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: Waiting for websocket to open...");
-        err = chiaki_cond_timedwait(&session->state_cond, &session->state_mutex,
-            SESSION_CREATION_TIMEOUT_SEC * 1000);
-        if(err == CHIAKI_ERR_TIMEOUT)
+        if(take_main_cancel(session))
         {
-            ws_wait_timed_out = true;
-            break;
+            chiaki_mutex_unlock(&session->state_mutex);
+            stop_websocket_thread(session);
+            return CHIAKI_ERR_CANCELED;
         }
-
-        chiaki_mutex_unlock(&session->state_mutex);
-        chiaki_mutex_lock(&session->stop_mutex);
-        bool should_stop = session->main_should_stop;
-        chiaki_mutex_unlock(&session->stop_mutex);
-        chiaki_mutex_lock(&session->state_mutex);
-        if(should_stop)
-            break;
+        const uint64_t remaining = gamehub_remote_remaining_ms(ws_deadline, chiaki_time_now_monotonic_ms());
+        if(!remaining)
+        {
+            chiaki_mutex_unlock(&session->state_mutex);
+            stop_websocket_thread(session);
+            return CHIAKI_ERR_TIMEOUT;
+        }
+        // A short wait also covers a cancellation signal sent before the wait.
+        err = chiaki_cond_timedwait(&session->state_cond, &session->state_mutex,
+            remaining < 100 ? remaining : 100);
+        if(err != CHIAKI_ERR_SUCCESS && err != CHIAKI_ERR_TIMEOUT)
+        {
+            chiaki_mutex_unlock(&session->state_mutex);
+            stop_websocket_thread(session);
+            return err;
+        }
     }
-    bool ws_open = (session->state & SESSION_STATE_WS_OPEN) != 0;
+    const bool ws_open = session->ws_open;
     chiaki_mutex_unlock(&session->state_mutex);
-
-    if(ws_wait_timed_out)
-    {
-        CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Timed out after %d seconds waiting for the push notification websocket to open", SESSION_CREATION_TIMEOUT_SEC);
-        stop_websocket_thread(session);
-        return CHIAKI_ERR_TIMEOUT;
-    }
-
-    chiaki_mutex_lock(&session->stop_mutex);
-    if(session->main_should_stop)
-    {
-        session->main_should_stop = false;
-        chiaki_mutex_unlock(&session->stop_mutex);
-        CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: canceled");
-        err = CHIAKI_ERR_CANCELED;
-        return err;
-    }
-    chiaki_mutex_unlock(&session->stop_mutex);
+    if(take_main_cancel(session))
+        return CHIAKI_ERR_CANCELED;
 
     if(!ws_open)
     {
@@ -1008,97 +1048,69 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_create(Session* session)
     }
     chiaki_mutex_unlock(&session->stop_mutex);
 
-    // FIXME: We're currently not using a shared timeout for both  notifications, i.e. if the first one
-    //        takes 29 secs arrive, and the second one takes 15 secs, we're not going to time out despite
-    //        exceeing SESSION_CREATION_TIMEOUT_SEC.
+    const uint64_t deadline = chiaki_time_now_monotonic_ms() + SESSION_CREATION_TIMEOUT_SEC * 1000;
     bool finished = false;
-    Notification *notif = NULL;
-    int notif_query = NOTIFICATION_TYPE_SESSION_CREATED
-                    | NOTIFICATION_TYPE_MEMBER_CREATED;
-    while (!finished)
+    while(!finished)
     {
-        err = wait_for_notification(session, &notif, notif_query, SESSION_CREATION_TIMEOUT_SEC * 1000);
-        if (err == CHIAKI_ERR_TIMEOUT)
-        {
-            CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Timed out waiting for holepunch session creation notifications.");
+        Notification *notif = NULL;
+        const uint64_t remaining = gamehub_remote_remaining_ms(deadline, chiaki_time_now_monotonic_ms());
+        if(!remaining)
+            return CHIAKI_ERR_TIMEOUT;
+        err = wait_for_notification(session, &notif,
+            NOTIFICATION_TYPE_SESSION_CREATED | NOTIFICATION_TYPE_MEMBER_CREATED, remaining);
+        if(err != CHIAKI_ERR_SUCCESS)
             return err;
-        }
-        else if (err == CHIAKI_ERR_CANCELED)
-        {
-            CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: canceled");
-            return err;
-        }
-        else if (err != CHIAKI_ERR_SUCCESS)
-        {
-            CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Failed to wait for holepunch session creation notifications.");
-            return err;
-        }
+
+        // Always release the state mutex before consuming a notification
+        // or returning an error. Do not hold it during an HTTP request.
         chiaki_mutex_lock(&session->state_mutex);
-        if (notif->type == NOTIFICATION_TYPE_SESSION_CREATED)
+        if(notif->type == NOTIFICATION_TYPE_SESSION_CREATED)
         {
-            session->state |= SESSION_STATE_CREATED;
-            CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: Holepunch session created.");
-            // Get the user's online id
             json_object *online_id_json = NULL;
             json_pointer_get(notif->json, "/to/onlineId", &online_id_json);
-            if (!online_id_json || !json_object_is_type(online_id_json, json_type_string))
+            const char *online_id = online_id_json &&
+                json_object_is_type(online_id_json, json_type_string)
+                ? json_object_get_string(online_id_json) : NULL;
+            if(!online_id || !*online_id)
+                err = CHIAKI_ERR_INVALID_DATA;
+            else if(!(session->state & SESSION_STATE_CREATED))
             {
-                CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: JSON does not contain member with online Id of user");
-                CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: JSON content omitted.");
-                err = CHIAKI_ERR_UNKNOWN;
-                break;
+                session->online_id = strdup(online_id);
+                if(!session->online_id)
+                    err = CHIAKI_ERR_MEMORY;
+                else
+                    session->state |= SESSION_STATE_CREATED;
             }
-            const char *online_id = json_object_get_string(online_id_json);
-            if (!online_id_json)
-            {
-                CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: could not extra PSN online id string.");
-                err = CHIAKI_ERR_UNKNOWN;
-                return err;
-            }
-            session->online_id = malloc((strlen(online_id) + 1) * sizeof(char));
-            if(!session->online_id)
-            {
-                CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: could not allocate space for PSN online id string.");
-                err = CHIAKI_ERR_MEMORY;
-                return err;
-            }
-            strcpy(session->online_id, online_id);
         }
-        else if (notif->type == NOTIFICATION_TYPE_MEMBER_CREATED)
-        {
+        else if(notif->type == NOTIFICATION_TYPE_MEMBER_CREATED)
             session->state |= SESSION_STATE_CLIENT_JOINED;
-            CHIAKI_LOGV(session->log, "chiaki_holepunch_session_create: Client joined.");
-        }
         else
-        {
-            CHIAKI_LOGE(session->log, "chiaki_holepunch_session_create: Got unexpected notification of type %d", notif->type);
-            err = CHIAKI_ERR_UNKNOWN;
-            return err;
-        }
-        chiaki_mutex_lock(&session->stop_mutex);
-        if(session->main_should_stop)
-        {
-            session->main_should_stop = false;
-            chiaki_mutex_unlock(&session->stop_mutex);
-            CHIAKI_LOGI(session->log, "chiaki_holepunch_session_create: canceled");
-            err = CHIAKI_ERR_CANCELED;
-            return err;
-        }
-        chiaki_mutex_unlock(&session->stop_mutex);
-        http_check_session(session, true);
-        log_session_state(session);
+            err = CHIAKI_ERR_INVALID_DATA;
         finished = (session->state & SESSION_STATE_CREATED) &&
-                        (session->state & SESSION_STATE_CLIENT_JOINED);
+                   (session->state & SESSION_STATE_CLIENT_JOINED);
+        log_session_state(session);
         chiaki_mutex_unlock(&session->state_mutex);
         clear_notification(session, notif);
+        if(err != CHIAKI_ERR_SUCCESS)
+            return err;
+        if(take_main_cancel(session))
+            return CHIAKI_ERR_CANCELED;
+        // Diagnostic request only; never hold state_mutex across network I/O.
+        http_check_session(session, true);
+        if(take_main_cancel(session))
+            return CHIAKI_ERR_CANCELED;
     }
-    return err;
+    return CHIAKI_ERR_SUCCESS;
 }
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
     Session* session, const uint8_t* device_uid,
     ChiakiHolepunchConsoleType console_type)
 {
+    if(take_main_cancel(session))
+        return CHIAKI_ERR_CANCELED;
+    if(console_type == CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5 && !device_uid)
+        return CHIAKI_ERR_INVALID_DATA;
     chiaki_mutex_lock(&session->state_mutex);
     if (!(session->state & SESSION_STATE_CREATED))
     {
@@ -1147,16 +1159,16 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
     }
     chiaki_mutex_unlock(&session->stop_mutex);
 
-    // FIXME: We're currently not using a shared timeout for both  notifications, i.e. if the first one
-    //        takes 29 secs arrive, and the second one takes 15 secs, we're not going to time out despite
-    //        exceeding SESSION_START_TIMEOUT_SEC.
+    const uint64_t deadline = chiaki_time_now_monotonic_ms() + SESSION_START_TIMEOUT_SEC * 1000;
     bool finished = false;
     Notification *notif = NULL;
-    int notif_query = NOTIFICATION_TYPE_MEMBER_CREATED
-                    | NOTIFICATION_TYPE_CUSTOM_DATA1_UPDATED;
+    int notif_query = NOTIFICATION_TYPE_MEMBER_CREATED | NOTIFICATION_TYPE_CUSTOM_DATA1_UPDATED;
     while (!finished)
     {
-        err = wait_for_notification(session, &notif, notif_query, SESSION_START_TIMEOUT_SEC * 1000);
+        const uint64_t remaining = gamehub_remote_remaining_ms(deadline, chiaki_time_now_monotonic_ms());
+        if(!remaining)
+            return CHIAKI_ERR_HOST_DOWN;
+        err = wait_for_notification(session, &notif, notif_query, remaining);
         if (err == CHIAKI_ERR_TIMEOUT)
         {
             CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Timed out waiting for holepunch session start notifications.");
@@ -1186,23 +1198,23 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: JSON does not contain member with a deviceUniqueId string field!");
                 CHIAKI_LOGV(session->log, "chiaki_holepunch_session_start: JSON content omitted.");
                 err = CHIAKI_ERR_UNKNOWN;
-                break;
+                goto start_notification_done;
             }
             const char *member_duid = json_object_get_string(member_duid_json);
-            if (strlen(member_duid) != 64)
+            if (json_object_get_string_len(member_duid_json) != 64 || strlen(member_duid) != 64)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: \"deviceUniqueId\" has unexpected length, got %zu, expected 64", strlen(member_duid));
                 err = CHIAKI_ERR_UNKNOWN;
-                break;
+                goto start_notification_done;
             }
 
             uint8_t duid_bytes[32];
-            ChiakiErrorCode err = hex_to_bytes(member_duid, duid_bytes, sizeof(duid_bytes));
+            err = hex_to_bytes(member_duid, duid_bytes, sizeof(duid_bytes));
             if(err != CHIAKI_ERR_SUCCESS)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Could not convert member duid to bytes");
                 err = CHIAKI_ERR_UNKNOWN;
-                break;
+                goto start_notification_done;
             }
             // We don't have duid beforehand for PS4
             if(console_type == CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4)
@@ -1211,7 +1223,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: holepunch session does not contain console");
                 err = CHIAKI_ERR_UNKNOWN;
-                break;
+                goto start_notification_done;
             }
 
             session->state |= SESSION_STATE_CONSOLE_JOINED;
@@ -1224,20 +1236,20 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: JSON does not contain \"customData1\" string field");
                 CHIAKI_LOGV(session->log, "chiaki_holepunch_session_start: JSON content omitted.");
                 err = CHIAKI_ERR_UNKNOWN;
-                break;
+                goto start_notification_done;
             }
             const char *custom_data1 = json_object_get_string(custom_data1_json);
             if (strlen(custom_data1) != 32)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: \"customData1\" has unexpected length, got %zu, expected 32", strlen(custom_data1));
                 err = CHIAKI_ERR_UNKNOWN;
-                break;
+                goto start_notification_done;
             }
             err = decode_customdata1(session->log, custom_data1, session->custom_data1, sizeof(session->custom_data1));
             if (err != CHIAKI_ERR_SUCCESS)
             {
                 CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Failed to decode customData1 with error %s", chiaki_error_string(err));
-                break;
+                goto start_notification_done;
             }
             session->state |= SESSION_STATE_CUSTOMDATA1_RECEIVED;
         }
@@ -1245,27 +1257,25 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_start(
         {
             CHIAKI_LOGE(session->log, "chiaki_holepunch_session_start: Got unexpected notification of type %d", notif->type);
             err = CHIAKI_ERR_UNKNOWN;
-            break;
+            goto start_notification_done;
         }
-        clear_notification(session, notif);
-        chiaki_mutex_lock(&session->stop_mutex);
-        if(session->main_should_stop)
-        {
-            session->main_should_stop = false;
-            chiaki_mutex_unlock(&session->stop_mutex);
-            CHIAKI_LOGI(session->log, "chiaki_holepunch_session_start: canceled");
-            err = CHIAKI_ERR_CANCELED;
-            return err;
-        }
-        chiaki_mutex_unlock(&session->stop_mutex);
-        http_check_session(session, false);
+start_notification_done:
         finished = (session->state & SESSION_STATE_CONSOLE_JOINED) &&
                    (session->state & SESSION_STATE_CUSTOMDATA1_RECEIVED);
+        if(err == CHIAKI_ERR_SUCCESS && finished)
+            session->state |= SESSION_STATE_STARTED;
         log_session_state(session);
         chiaki_mutex_unlock(&session->state_mutex);
+        clear_notification(session, notif);
+        if(err != CHIAKI_ERR_SUCCESS)
+            return err;
+        if(take_main_cancel(session))
+            return CHIAKI_ERR_CANCELED;
+        http_check_session(session, false);
+        if(take_main_cancel(session))
+            return CHIAKI_ERR_CANCELED;
     }
-    chiaki_mutex_unlock(&session->state_mutex);
-    return err;
+    return CHIAKI_ERR_SUCCESS;
 }
 
 /**
@@ -1519,6 +1529,8 @@ cleanup:
 CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* session, ChiakiHolepunchPortType port_type)
 {
     ChiakiErrorCode err;
+    chiaki_socket_t sock = CHIAKI_INVALID_SOCKET;
+    bool owns_selected_socket = false;
     chiaki_mutex_lock(&session->state_mutex);
     if (port_type == CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL
         && !(session->state & SESSION_STATE_CUSTOMDATA1_RECEIVED))
@@ -1557,6 +1569,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
         goto offer_cleanup;
     }
     ConnectionRequest *console_req = console_offer_msg->conn_request;
+    if(!console_req || !console_req->candidates || !console_req->num_candidates)
+    {
+        err = CHIAKI_ERR_INVALID_DATA;
+        goto cleanup;
+    }
     memcpy(session->hashed_id_console, console_req->local_hashed_id, sizeof(session->hashed_id_console));
     session->sid_console = console_req->sid;
 
@@ -1595,8 +1612,15 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
     // Send our own OFFER
     const int our_offer_req_id = session->local_req_id;
     session->local_req_id++;
+    if(!session->our_offer_msg)
+    {
+        err = CHIAKI_ERR_INVALID_DATA;
+        goto cleanup;
+    }
     session->our_offer_msg->req_id = our_offer_req_id;
-    send_offer(session);
+    err = send_offer(session);
+    if(err != CHIAKI_ERR_SUCCESS)
+        goto cleanup;
 
     // Wait for ACK of OFFER, ignore other OFFERs, simply ACK them
     err = wait_for_session_message_ack(
@@ -1619,7 +1643,6 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
     http_check_session(session, true);
 
     // Find candidate that we can use to connect to the console
-    chiaki_socket_t sock = CHIAKI_INVALID_SOCKET;
     for(size_t i = 0; i < console_req->num_candidates; i++)
     {
         print_candidate(session->log, &console_req->candidates[i]);
@@ -1633,6 +1656,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_holepunch_session_punch_hole(Session* sessi
             port_type == CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL ? "control" : "data");
         goto cleanup;
     }
+    // check_candidates transferred the selected socket and cleared its aliases.
+    owns_selected_socket = true;
     chiaki_mutex_lock(&session->stop_mutex);
     if(session->main_should_stop)
     {
@@ -1747,6 +1772,40 @@ cleanup_msg:
 cleanup:
     if(err != CHIAKI_ERR_SUCCESS)
     {
+        // No streaming caller receives this socket on a failed punch.
+        if(owns_selected_socket && !CHIAKI_SOCKET_IS_INVALID(sock))
+        {
+            if(session->ctrl_sock == sock)
+                session->ctrl_sock = CHIAKI_INVALID_SOCKET;
+            if(session->data_sock == sock)
+                session->data_sock = CHIAKI_INVALID_SOCKET;
+            CHIAKI_SOCKET_CLOSE(sock);
+        }
+        if(!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
+        {
+            if(session->ctrl_sock == session->ipv4_sock)
+                session->ctrl_sock = CHIAKI_INVALID_SOCKET;
+            if(session->data_sock == session->ipv4_sock)
+                session->data_sock = CHIAKI_INVALID_SOCKET;
+            CHIAKI_SOCKET_CLOSE(session->ipv4_sock);
+            session->ipv4_sock = CHIAKI_INVALID_SOCKET;
+        }
+        if(!CHIAKI_SOCKET_IS_INVALID(session->ipv6_sock))
+        {
+            if(session->ctrl_sock == session->ipv6_sock)
+                session->ctrl_sock = CHIAKI_INVALID_SOCKET;
+            if(session->data_sock == session->ipv6_sock)
+                session->data_sock = CHIAKI_INVALID_SOCKET;
+            CHIAKI_SOCKET_CLOSE(session->ipv6_sock);
+            session->ipv6_sock = CHIAKI_INVALID_SOCKET;
+        }
+    }
+    chiaki_mutex_lock(&session->notif_mutex);
+    session_message_free(console_offer_msg);
+    chiaki_mutex_unlock(&session->notif_mutex);
+offer_cleanup:
+    if(err != CHIAKI_ERR_SUCCESS)
+    {
         if(!CHIAKI_SOCKET_IS_INVALID(session->ipv4_sock))
         {
             CHIAKI_SOCKET_CLOSE(session->ipv4_sock);
@@ -1758,10 +1817,6 @@ cleanup:
             session->ipv6_sock = CHIAKI_INVALID_SOCKET;
         }
     }
-    chiaki_mutex_lock(&session->notif_mutex);
-    session_message_free(console_offer_msg);
-    chiaki_mutex_unlock(&session->notif_mutex);
-offer_cleanup:
     if(session->our_offer_msg)
     {
         session_message_free(session->our_offer_msg);
@@ -1803,12 +1858,16 @@ CHIAKI_EXPORT void chiaki_holepunch_session_set_port_guessing_socks(Session* ses
         session->port_guessing_socks = count;
 }
 
-CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
+CHIAKI_EXPORT void chiaki_holepunch_session_disconnect(Session* session)
 {
+    // All negotiation callers have joined. The WebSocket may still be alive.
+    chiaki_mutex_lock(&session->stop_mutex);
+    session->main_should_stop = false;
+    chiaki_mutex_unlock(&session->stop_mutex);
     chiaki_mutex_lock(&session->state_mutex);
     bool ws_open = session->ws_open;
     chiaki_mutex_unlock(&session->state_mutex);
-    if(ws_open && session->ws_thread_created)
+    if(ws_open && session->ws_thread_created && session->session_id[0])
     {
         ChiakiErrorCode err = deleteSession(session);
         if(err != CHIAKI_ERR_SUCCESS)
@@ -1849,11 +1908,11 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
         }
     }
     stop_websocket_thread(session);
-    if(session->upnp_thread_running)
+    if(session->upnp_thread_created)
     {
         CHIAKI_LOGI(session->log, "Waiting for UPnP discovery thread to finish...");
         chiaki_thread_join(&session->upnp_thread, NULL);
-        session->upnp_thread_running = false;
+        session->upnp_thread_created = false;
     }
     if(session->gw.data)
     {
@@ -1871,9 +1930,32 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
             else
                 CHIAKI_LOGE(session->log, "Couldn't delete UPNP local port data mapping");
         }
-        free(session->gw.data);
-        free(session->gw.urls);
+        free_gateway_info(&session->gw);
     }
+}
+
+CHIAKI_EXPORT void chiaki_holepunch_session_abandon_sockets(Session *session)
+{
+    chiaki_socket_t *sockets[] = { &session->ctrl_sock, &session->data_sock,
+        &session->ipv4_sock, &session->ipv6_sock };
+    for(size_t i = 0; i < sizeof(sockets) / sizeof(sockets[0]); ++i)
+    {
+        if(CHIAKI_SOCKET_IS_INVALID(*sockets[i]))
+            continue;
+        chiaki_socket_t socket = *sockets[i];
+        for(size_t j = i; j < sizeof(sockets) / sizeof(sockets[0]); ++j)
+            if(*sockets[j] == socket)
+                *sockets[j] = CHIAKI_INVALID_SOCKET;
+        CHIAKI_SOCKET_CLOSE(socket);
+    }
+}
+
+CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
+{
+    chiaki_holepunch_session_disconnect(session);
+    if(session->our_offer_msg)
+        session_message_free(session->our_offer_msg);
+    free(session->local_candidates);
     if (session->oauth_header)
         free(session->oauth_header);
     if(session->session_id_header)
@@ -1890,6 +1972,7 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
     {
         chiaki_mutex_lock(&session->notif_mutex);
         notification_queue_free(session->ws_notification_queue);
+        free(session->ws_notification_queue);
         chiaki_mutex_unlock(&session->notif_mutex);
     }
     for(int i=0; i < session->num_stun_servers; i++)
@@ -1906,6 +1989,8 @@ CHIAKI_EXPORT void chiaki_holepunch_session_fini(Session* session)
     chiaki_cond_fini(&session->notif_cond);
     chiaki_mutex_fini(&session->state_mutex);
     chiaki_cond_fini(&session->state_cond);
+    chiaki_mutex_fini(&session->stop_mutex);
+    free(session);
 }
 
 CHIAKI_EXPORT void chiaki_holepunch_main_thread_cancel(Session *session, bool stop_thread)
@@ -2074,7 +2159,7 @@ static inline size_t curl_write_cb(
         response_data->data = tmp;
     else
     {
-        free(response_data->data);
+        // The caller still owns the original buffer after realloc failure.
         // TODO: Use Chiaki logger!
         fprintf(stderr, "curl_write_cb: realloc failed\n");
         return 0;
@@ -2086,16 +2171,10 @@ static inline size_t curl_write_cb(
     return realsize;
 }
 
-static ChiakiErrorCode hex_to_bytes(const char* hex_str, uint8_t* bytes, size_t max_len) {
-    size_t len = strlen(hex_str);
-    if (len > max_len * 2) {
-        len = max_len * 2;
-    }
-    for (size_t i = 0; i < len; i += 2) {
-        if(sscanf(hex_str + i, "%2hhx", &bytes[i / 2]) != 1)
-            return CHIAKI_ERR_INVALID_DATA;
-    }
-    return CHIAKI_ERR_SUCCESS;
+static ChiakiErrorCode hex_to_bytes(const char* hex_str, uint8_t* bytes, size_t max_len)
+{
+    return gamehub_remote_decode_hex(hex_str, bytes, max_len)
+        ? CHIAKI_ERR_SUCCESS : CHIAKI_ERR_INVALID_DATA;
 }
 
 static void bytes_to_hex(const uint8_t* bytes, size_t len, char* hex_str, size_t max_len) {
@@ -3550,16 +3629,22 @@ static ChiakiErrorCode http_send_session_message(Session *session, SessionMessag
     char *payload_str = NULL;
     size_t payload_len = 0;
     if(short_msg)
-        short_message_serialize(session, message, &payload_str, &payload_len);
+        err = short_message_serialize(session, message, &payload_str, &payload_len);
     else
-        session_message_serialize(session, message, &payload_str, &payload_len);
+        err = session_message_serialize(session, message, &payload_str, &payload_len);
+    if(err != CHIAKI_ERR_SUCCESS || !payload_str)
+    {
+        free(payload_str);
+        free(response_data.data);
+        return err == CHIAKI_ERR_SUCCESS ? CHIAKI_ERR_INVALID_DATA : err;
+    }
     char msg_buf[sizeof(session_message_envelope_fmt) * 2 + payload_len];
     snprintf(
         msg_buf, sizeof(msg_buf), session_message_envelope_fmt,
         payload_str, session->account_id, console_uid_str,
         session->console_type == CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS4 ? "PS4" : "PS5"
     );
-    CHIAKI_LOGV(session->log, "Message to send: %s", msg_buf);
+    CHIAKI_LOGV(session->log, "Sending PSN session message (payload omitted).");
     CURL *curl = curl_easy_init();
     if(!curl)
     {
@@ -5293,65 +5378,6 @@ static json_object* session_message_get_payload(ChiakiLog *log, json_object *ses
  * @param[in] types The types of notifications to look for (ORed together if multiple)
  * @param[in] timeout_ms The amount of time to wait before timing out
 */
-static ChiakiErrorCode wait_for_notification(
-    Session *session, Notification** out,
-    uint16_t types, uint64_t timeout_ms)
-{
-    uint64_t waiting_since = chiaki_time_now_monotonic_us();
-    uint64_t now = waiting_since;
-    Notification *last_known = NULL;
-
-    ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
-    chiaki_mutex_lock(&session->notif_mutex);
-    while (true) {
-        while (session->ws_notification_queue->rear == last_known || session->ws_notification_queue->rear == NULL)
-        {
-            err = chiaki_cond_timedwait(&session->notif_cond, &session->notif_mutex, timeout_ms);
-            if (err == CHIAKI_ERR_TIMEOUT)
-            {
-                now = chiaki_time_now_monotonic_us();
-                if ((now - waiting_since) > (timeout_ms * MILLISECONDS_US))
-                {
-                    CHIAKI_LOGE(session->log, "wait_for_notification: Timed out waiting for holepunch session messages");
-                    err = CHIAKI_ERR_TIMEOUT;
-                    goto cleanup;
-                }
-            }
-            assert(err == CHIAKI_ERR_SUCCESS || err == CHIAKI_ERR_TIMEOUT);
-            chiaki_mutex_lock(&session->stop_mutex);
-            if(session->main_should_stop)
-            {
-                session->main_should_stop = false;
-                chiaki_mutex_unlock(&session->stop_mutex);
-                err = CHIAKI_ERR_CANCELED;
-                goto cleanup;
-            }
-            chiaki_mutex_unlock(&session->stop_mutex);
-        }
-        Notification *notif;
-        if(last_known)
-            notif = last_known->next;
-        else
-            notif = session->ws_notification_queue->front;
-        while (notif != NULL && notif != last_known)
-        {
-            if (notif->type & types)
-            {
-                CHIAKI_LOGV(session->log, "wait_for_notification: Found notification of type %d", notif->type);
-                *out = notif;
-                err = CHIAKI_ERR_SUCCESS;
-                goto cleanup;
-            }
-            last_known = notif;
-            notif = notif->next;
-        }
-    }
-
-cleanup:
-    chiaki_mutex_unlock(&session->notif_mutex);
-    return err;
-}
-
 static ChiakiErrorCode clear_notification(
     Session *session, Notification *notification)
 {
@@ -5389,130 +5415,7 @@ static ChiakiErrorCode clear_notification(
     return CHIAKI_ERR_SUCCESS;
 }
 
-/**
- * Wait for a SessionMessage to arrive
- *
- * @param[in] session Pointer to the session context
- * @param[out] out The new SessionMessage object that's been created from the arrived json over the websocket
- * @param[in] types The types of messages to look for (ORed together if multiple)
- * @param[in] timeout_ms The amount of time to wait before timing out
-*/
-static ChiakiErrorCode wait_for_session_message(
-    Session *session, SessionMessage** out,
-    uint16_t types, uint64_t timeout_ms)
-{
-    ChiakiErrorCode err;
-    bool finished = false;
-    Notification *notif = NULL;
-    SessionMessage *msg = NULL;
-    uint32_t notif_query = NOTIFICATION_TYPE_SESSION_MESSAGE_CREATED;
-    while (!finished)
-    {
-        err = wait_for_notification(session, &notif, notif_query, SESSION_START_TIMEOUT_SEC * 1000);
-        if (err == CHIAKI_ERR_TIMEOUT)
-        {
-            CHIAKI_LOGE(session->log, "Timed out waiting for holepunch session message notification.");
-            return err;
-        }
-        else if (err != CHIAKI_ERR_SUCCESS)
-        {
-            CHIAKI_LOGE(session->log, "Failed to wait for holepunch session message notification.");
-            return err;
-        }
-        chiaki_mutex_lock(&session->stop_mutex);
-        if(session->main_should_stop)
-        {
-            session->main_should_stop = false;
-            chiaki_mutex_unlock(&session->stop_mutex);
-            err = CHIAKI_ERR_CANCELED;
-            return err;
-        }
-        chiaki_mutex_unlock(&session->stop_mutex);
-        json_object *payload = session_message_get_payload(session->log, notif->json);
-        err = session_message_parse(session->log, payload, &msg);
-        json_object_put(payload);
-        if (err != CHIAKI_ERR_SUCCESS)
-        {
-            CHIAKI_LOGE(session->log, "Failed to parse holepunch session message");
-            session_message_free(msg);
-            return err;
-        }
-        if(msg->action & SESSION_MESSAGE_ACTION_TERMINATE)
-        {
-            CHIAKI_LOGW(session->log, "Holepunch session received Terminate message, terminating %d", msg->action);
-            err = CHIAKI_ERR_CANCELED;
-            session_message_free(msg);
-            return err;
-        }
-        if (!(msg->action & types))
-        {
-            CHIAKI_LOGV(session->log, "Ignoring holepunch session message with action %d", msg->action);
-            session_message_free(msg);
-            msg = NULL;
-            clear_notification(session, notif);
-            continue;
-        }
-        finished = true;
-    }
-    msg->notification = notif;
-    *out = msg;
-    return CHIAKI_ERR_SUCCESS;
-}
-
-/**
- * Wait for an ack for a SessionMessage
- *
- * @param[in] session Pointer to the session context
- * @param[in] req_id The request id of the message to be acked (will also be the request id of the ack)
- * @param[in] timeout_ms The amount of time to wait before timing out
-*/
-
-static ChiakiErrorCode wait_for_session_message_ack(
-    Session *session, int req_id, uint64_t timeout_ms)
-{
-    ChiakiErrorCode err = CHIAKI_ERR_SUCCESS;
-    SessionMessage *msg = NULL;
-    uint32_t msg_query = SESSION_MESSAGE_ACTION_RESULT;
-    bool finished = false;
-    while (!finished)
-    {
-        err = wait_for_session_message(session, &msg, msg_query, SESSION_START_TIMEOUT_SEC * 1000);
-        if (err == CHIAKI_ERR_TIMEOUT)
-        {
-            CHIAKI_LOGE(session->log, "wait_for_session_message_ack: Timed out waiting for holepunch session connection offer ACK notification.");
-            return err;
-        }
-        else if (err != CHIAKI_ERR_SUCCESS)
-        {
-            CHIAKI_LOGE(session->log, "wait_for_session_message_ack: Failed to wait for holepunch session connection offer ACK notification.");
-            return err;
-        }
-        chiaki_mutex_lock(&session->stop_mutex);
-        if(session->main_should_stop)
-        {
-            session->main_should_stop = false;
-            session_message_free(msg);
-            chiaki_mutex_unlock(&session->stop_mutex);
-            err = CHIAKI_ERR_CANCELED;
-            return err;
-        }
-        if (msg->req_id != req_id)
-        {
-            CHIAKI_LOGE(session->log, "wait_for_session_message_ack: Got ACK for unexpected request ID %d", msg->req_id);
-            session_message_free(msg);
-            msg = NULL;
-            chiaki_mutex_unlock(&session->stop_mutex);
-            continue;
-        }
-        finished = true;
-        chiaki_mutex_unlock(&session->stop_mutex);
-        chiaki_mutex_lock(&session->notif_mutex);
-        session_message_free(msg);
-        chiaki_mutex_unlock(&session->notif_mutex);
-    }
-
-    return err;
-}
+#include "gamehub_remote_wait_impl.h"
 
 /**
  * Parse the json object received over the websocket into a SessionMessage

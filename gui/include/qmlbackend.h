@@ -15,6 +15,7 @@
 #include <QFutureWatcher>
 #include <QFuture>
 #include <QAtomicInteger>
+#include <QPointer>
 #ifdef CHIAKI_HAVE_WEBENGINE
 #include <QQuickWebEngineProfile>
 #include <QWebEngineUrlRequestInterceptor>
@@ -86,6 +87,7 @@ class QmlBackend : public QObject
     Q_PROPERTY(QVariantList hosts READ hosts NOTIFY hostsChanged)
     Q_PROPERTY(QVariantList hiddenHosts READ hiddenHosts NOTIFY hiddenHostsChanged)
     Q_PROPERTY(bool autoConnect READ autoConnect NOTIFY autoConnectChanged)
+    Q_PROPERTY(bool managedStream READ managedStream CONSTANT)
     Q_PROPERTY(PsnConnectState connectState READ connectState WRITE setConnectState NOTIFY connectStateChanged)
     Q_PROPERTY(QVariantList currentControllerMapping READ currentControllerMapping NOTIFY currentControllerMappingChanged)
     Q_PROPERTY(QString currentControllerType READ currentControllerType NOTIFY currentControllerTypeChanged)
@@ -111,7 +113,11 @@ public:
         ConnectFailedConsoleUnreachable,
     };
     Q_ENUM(PsnConnectState);
-    QmlBackend(Settings *settings, QmlMainWindow *window);
+    QmlBackend(Settings *settings, QmlMainWindow *window, bool managed = false);
+    bool managedStream() const { return managed_stream; }
+    bool managedSessionRetiring() const;
+    bool managedRemoteCleaning() const { return managed_remote_cleaning; }
+    void shutdownManagedSession();
     ~QmlBackend();
 
     QmlMainWindow *qmlWindow() const;
@@ -221,6 +227,8 @@ public:
 
 signals:
     void sessionChanged(StreamSession *session);
+    void managedRemoteCleanupStarted();
+    void managedFramePrepared();
     void psnConnect(StreamSession *session, const QString &duid, const bool &ps5);
     void showPsnView();
     void connectStateChanged();
@@ -283,10 +291,23 @@ private:
     void updateStreamShortcut();
     QString getExecutable();
     void teardownSession();
+    void releaseManagedControllers();
+    void retireManagedRemoteSession();
 
     Settings *settings = {};
     QmlSettings *settings_qml = {};
     QmlMainWindow *window = {};
+    const bool managed_stream;
+    bool managed_controllers_active = false;
+    bool managed_psn_pending = false;
+    bool managed_remote_cancelled = false;
+    bool managed_remote_cleaning = false;
+    bool managed_remote_stop_requested = false;
+    QFuture<void> managed_remote_stop;
+    QFutureWatcher<void> managed_remote_cleanup;
+    QPointer<StreamSession> managed_retiring_session;
+    QAtomicInteger<quint64> managed_frame_generation{0};
+    QObject *managed_frame_context = nullptr;
     StreamSession *session = {};
     QThread *frame_thread = {};
     QTimer *psn_reconnect_timer = {};

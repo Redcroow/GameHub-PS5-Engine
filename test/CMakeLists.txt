@@ -87,3 +87,8 @@ add_test(NAME gamehub-remote-identity COMMAND gamehub-remote-identity-test)
 # Deterministic tests of the internal remote negotiation wait implementation.
 add_executable(gamehub-remote-wait-test gamehub_remote_wait_test.c)
 add_test(NAME gamehub-remote-wait COMMAND gamehub-remote-wait-test)
+
+# GameHub monotonic clock and overflow regression tests.
+add_executable(gamehub-time-test gamehub_time_test.c)
+target_link_libraries(gamehub-time-test PRIVATE chiaki-lib)
+add_test(NAME gamehub-monotonic-time COMMAND gamehub-time-test)

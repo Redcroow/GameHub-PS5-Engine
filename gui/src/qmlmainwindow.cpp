@@ -5,6 +5,10 @@
 #include <qpa/qplatformwindow_p.h>
 #endif
 #include "qmlmainwindow.h"
+#include "gamehub_render_frame_tag.h"
+#include "gamehub_session_render_barrier.h"
+#include "gamehub_stored_frame_ownership.h"
+
 #include "qmlbackend.h"
 #include "qmlsvgprovider.h"
 #include "chiaki/log.h"
@@ -574,25 +578,29 @@ protected:
             {
                 QMutexLocker locker(&mutex);
                 active = false;
-                if (!has_pending_task)
-                    drained.wakeAll();
-            }
-            if (owner) {
-                QMutexLocker locker(&mutex);
-                if (!has_pending_task)
-                    owner->deferred_present_in_flight.storeRelease(0);
-            }
-            if (owner) {
-                QMutexLocker locker(&mutex);
+
                 if (!has_pending_task) {
-                    QMetaObject::invokeMethod(owner, [owner = this->owner]() {
-                        if (!owner)
-                            return;
-                        if (owner->hasBufferedWork())
-                            owner->scheduleUpdate(false, QmlMainWindow::UpdateRequestReason::PendingFrame);
-                        else
-                            owner->scheduleUpdate(false, QmlMainWindow::UpdateRequestReason::FinalizePending);
-                    }, Qt::QueuedConnection);
+                    // Publish the completed presentation state before
+                    // allowing drain() or isIdle() to observe it.
+                    if (owner)
+                        owner->deferred_present_in_flight.storeRelease(0);
+
+                    drained.wakeAll();
+
+                    if (owner) {
+                        QMetaObject::invokeMethod(owner, [owner = this->owner]() {
+                            if (!owner)
+                                return;
+                            if (owner->session_transition_pending.loadAcquire() != 0) {
+                                owner->tryCompleteSessionTransition();
+                                return;
+                            }
+                            if (owner->hasBufferedWork())
+                                owner->scheduleUpdate(false, QmlMainWindow::UpdateRequestReason::PendingFrame);
+                            else
+                                owner->scheduleUpdate(false, QmlMainWindow::UpdateRequestReason::FinalizePending);
+                        }, Qt::QueuedConnection);
+                    }
                 }
             }
         }
@@ -2210,6 +2218,20 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex,
 {
     AVFrame *frame = reinterpret_cast<AVFrame *>(src->frame_data);
     QmlMainWindow *q = reinterpret_cast<QmlMainWindow *>(frame->opaque);
+
+    auto telemetry = GameHub::RenderFrameTag::telemetryFor(frame);
+
+    auto *operations = telemetry
+        ? GameHub::renderOperationsForRole(
+              telemetry->render,
+              GameHub::RenderFrameTag::roleFor(frame))
+        : nullptr;
+
+    if (operations)
+        GameHub::recordRenderMappingAttempt(
+            *operations,
+            GameHub::RenderMappingPath::Queued);
+
     pl_avframe_params av_params{
         .frame      = frame,
         .tex        = tex,};
@@ -2224,11 +2246,23 @@ static bool map_frame(pl_gpu gpu, pl_tex *tex,
             << " fmt=" << frame->format;
     }
 
+    if (operations)
+        GameHub::recordRenderMappingOutcome(
+            *operations,
+            GameHub::RenderMappingPath::Queued,
+            ok,
+            ok ? out_frame->num_planes : 0);
+
     if (!ok) {
         fprintf(stderr, "Failed mapping AVFrame!\n");
         qCWarning(chiakiGui) << "Failed to map AVFrame to Placebo frame!";
-        if(q->getBackend() && q->getBackend()->zeroCopy())
+        if(q && q->getBackend() && q->getBackend()->zeroCopy())
         {
+            if (operations)
+                GameHub::recordRenderMappingFallback(
+                    *operations,
+                    GameHub::RenderMappingPath::Queued);
+
             qCInfo(chiakiGui) << "Mapping frame failed, trying without zero copy!";
             q->getBackend()->disableZeroCopy();
         }
@@ -2264,6 +2298,9 @@ static void discard_frame(const struct pl_source_frame *src)
     }
     const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     QmlMainWindow *q = frame ? reinterpret_cast<QmlMainWindow *>(frame->opaque) : nullptr;
+
+    GameHub::recordPlaceboDiscard(frame, q);
+
     const QString detail = q ? q->describePlaceboDiscardReason(now_us)
                              : QStringLiteral("cause=owner_missing");
     const QByteArray detail_utf8 = detail.toUtf8();
@@ -2277,6 +2314,12 @@ static void discard_frame(const struct pl_source_frame *src)
 static void discard_snapshot_frame(const struct pl_source_frame *src)
 {
     AVFrame *frame = reinterpret_cast<AVFrame *>(src->frame_data);
+
+    QmlMainWindow *q =
+        frame ? reinterpret_cast<QmlMainWindow *>(frame->opaque) : nullptr;
+
+    GameHub::recordPlaceboDiscard(frame, q);
+
     av_frame_free(&frame);
 }
 
@@ -2291,7 +2334,15 @@ static AVFrame *clone_frame_for_replay(const AVFrame *frame)
     if (!frame)
         return nullptr;
 
-    return av_frame_clone(frame);
+    AVFrame *clone = av_frame_clone(frame);
+
+    if (clone) {
+        GameHub::RenderFrameTag::markDerivedRole(
+            clone,
+            GameHub::RenderFrameRole::Replay);
+    }
+
+    return clone;
 }
 
 static AVFrame *make_fallback_snapshot_frame(const AVFrame *frame)
@@ -2699,7 +2750,12 @@ QmlMainWindow::~QmlMainWindow()
         fclose(file);
     }
     pl_cache_destroy(&placebo_cache);
-    pl_queue_destroy(&placebo_queue);
+    {
+        GameHub::ScopedPlaceboDiscardContext discard_context(
+            this,
+            GameHub::PlaceboDiscardContext::Destroy);
+        pl_queue_destroy(&placebo_queue);
+    }
     pl_renderer_destroy(&placebo_renderer);
     // User shader hooks hold a reference to the GPU (their descriptors destroy
     // buffers/textures via p->gpu), so they must be released before the GPU is.
@@ -3072,6 +3128,15 @@ bool QmlMainWindow::configuredFrameMixerEnabledForScheduling() const
 
 void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, qint64 decoder_delivery_us)
 {
+    if (session_transition_pending.loadAcquire() != 0) {
+        GameHub::recordRenderFrameEvent(
+            frame.frame,
+            &GameHub::RenderOperationStats::session_transition_rejected);
+
+        av_frame_free(&frame.frame);
+        return;
+    }
+
     const qint64 present_entry_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     if (decoder_delivery_us > 0 && present_entry_us >= decoder_delivery_us) {
         const qint64 gui_handoff_us = present_entry_us - decoder_delivery_us;
@@ -3091,6 +3156,10 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
         {
             QMutexLocker locker(&direct_frame_mutex);
             if (direct_pending_frame) {
+                GameHub::recordRenderFrameEvent(
+                    direct_pending_frame,
+                    &GameHub::RenderStats::direct_pending_replaced);
+
                 av_frame_free(&direct_pending_frame);
                 dropped_frames_current.fetchAndAddRelaxed(1);
             }
@@ -3182,7 +3251,12 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
             }
         } else if (queue_pts_origin < 0.0 || frame.pts + 1e-6 < queue_pts_origin) {
             logPtsRollback("presentFrame/rollback", frame.pts, queue_pts_origin, false, frame.duration * 1000.0);
-            pl_queue_reset(placebo_queue);
+            {
+                GameHub::ScopedPlaceboDiscardContext discard_context(
+                    this,
+                    GameHub::PlaceboDiscardContext::TimelineReset);
+                pl_queue_reset(placebo_queue);
+            }
             placebo_queue_resets++;
             queue_rollback_pending = false;
             resetQueueDepthTracking();
@@ -3458,6 +3532,13 @@ void QmlMainWindow::presentFrame(ChiakiFfmpegFrame frame, int32_t frames_lost, q
                 << "Dropping stale pending frame after newer direct queue submission"
                 << "pending_pts=" << dropped_pts
                 << "queued_pts=" << frame.pts;
+
+            if (!pending_frame_synthetic_warmup) {
+                GameHub::recordRenderFrameEvent(
+                    pending_frame,
+                    &GameHub::RenderStats::pending_stale_dropped);
+            }
+
             increaseDroppedFrames();
             dropPendingFrameLocked();
             const bool pending_now = pending_frame != nullptr;
@@ -3544,7 +3625,12 @@ void QmlMainWindow::resetPlaceboQueue()
         << "preserve_timeline=" << preserve_timeline
         << "queue_pts_origin=" << queue_pts_origin
         << "playback_started=" << playback_started;
-    pl_queue_reset(placebo_queue);
+    {
+        GameHub::ScopedPlaceboDiscardContext discard_context(
+            this,
+            GameHub::PlaceboDiscardContext::RequestedReset);
+        pl_queue_reset(placebo_queue);
+    }
     placebo_queue_resets++;
     // the next stored frame is compared with the new origin as usual
     queue_rollback_pending = false;
@@ -3739,6 +3825,12 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
                 if (dropped.frame) {
                     logDroppedFrameReason("pending_overflow_disabled_drop", static_cast<qint64>(now_us), dropped.pts,
                                           "overflow disabled");
+                    if (!dropped.synthetic_warmup) {
+                        GameHub::recordRenderFrameEvent(
+                            dropped.frame,
+                            &GameHub::RenderStats::pending_overflow_dropped);
+                    }
+
                     increaseDroppedFrames();
                     av_frame_free(&dropped.frame);
                 }
@@ -3774,6 +3866,13 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
                         << "Dropping stale pending frame before overflow insert"
                         << "frame_pts=" << frame.pts
                         << "newest_pending_pts=" << newest_pending_pts;
+
+                    if (!synthetic_warmup) {
+                        GameHub::recordRenderFrameEvent(
+                            stored_frame,
+                            &GameHub::RenderStats::pending_stale_rejected);
+                    }
+
                     increaseDroppedFrames();
                     av_frame_free(&stored_frame);
                     if (take_ownership)
@@ -3783,6 +3882,12 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
                 if (overflow_limit == 0) {
                     logDroppedFrameReason("pending_overflow_disabled_replace", static_cast<qint64>(chiaki_time_now_monotonic_us()), pending_pts,
                                           "overflow disabled");
+                    if (!pending_frame_synthetic_warmup) {
+                        GameHub::recordRenderFrameEvent(
+                            pending_frame,
+                            &GameHub::RenderStats::pending_overflow_replaced);
+                    }
+
                     increaseDroppedFrames();
                     av_frame_free(&pending_frame);
                     pending_frame = stored_frame;
@@ -3799,6 +3904,12 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
                         if (dropped.frame) {
                             logDroppedFrameReason("pending_overflow_evict", static_cast<qint64>(chiaki_time_now_monotonic_us()), dropped.pts,
                                                   "overflow queue full");
+                            if (!dropped.synthetic_warmup) {
+                                GameHub::recordRenderFrameEvent(
+                                    dropped.frame,
+                                    &GameHub::RenderStats::pending_overflow_evicted);
+                            }
+
                             increaseDroppedFrames();
                             av_frame_free(&dropped.frame);
                         }
@@ -4004,6 +4115,13 @@ void QmlMainWindow::prunePendingFramesBeforeLocked(double cutoff_pts)
         if (!entry.frame)
             return;
         logDroppedFrameReason(reason, now_us, entry.pts, "rollback cleanup");
+
+        if (!entry.synthetic_warmup) {
+            GameHub::recordRenderFrameEvent(
+                entry.frame,
+                &GameHub::RenderStats::pending_rollback_pruned);
+        }
+
         increaseDroppedFrames();
         av_frame_free(&entry.frame);
     };
@@ -4017,6 +4135,7 @@ void QmlMainWindow::prunePendingFramesBeforeLocked(double cutoff_pts)
         dropped.duration = pending_duration;
         dropped.queue_origin = pending_frame_queue_origin;
         dropped.stored_us = pending_frame_stored_us;
+        dropped.synthetic_warmup = pending_frame_synthetic_warmup;
         pending_frame = nullptr;
         pending_frame_synthetic_warmup = false;
         pending_pts = 0.0;
@@ -4331,6 +4450,14 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
                 << "Dropping stale stored frame before queue submission"
                 << "frame_pts=" << pts
                 << "newest_queued_pts=" << newest_queued_frame_pts;
+
+            if (discard_cb == discard_frame ||
+                discard_cb == discard_snapshot_frame) {
+                GameHub::recordRenderFrameEvent(
+                    frame,
+                    &GameHub::RenderStats::stored_stale_dropped);
+            }
+
             increaseDroppedFrames();
             av_frame_free(&frame);
             return false;
@@ -4340,7 +4467,12 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
         double queue_origin = synthetic_warmup ? pts : queue_pts_origin;
         if (!synthetic_warmup && (rollback_pending || queue_pts_origin < 0.0 || pts + 1e-6 < queue_pts_origin)) {
             logPtsRollback("applyPendingFrame/rollback", pts, queue_pts_origin, preserve_timeline, duration * 1000.0);
-            pl_queue_reset(placebo_queue);
+            {
+                GameHub::ScopedPlaceboDiscardContext discard_context(
+                    this,
+                    GameHub::PlaceboDiscardContext::TimelineReset);
+                pl_queue_reset(placebo_queue);
+            }
             placebo_queue_resets++;
             queue_rollback_pending = false;
             resetQueueDepthTracking();
@@ -4378,11 +4510,26 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
             .discard = discard_cb,
         };
         queue_depth_before_push = pl_queue_num_frames(placebo_queue);
-        if (queue_depth_before_push >= submission_depth_limit) {
+
+        // A warmup frame must have exactly one owner.
+        // Decide whether to defer it before submitting it to libplacebo.
+        const bool defer_warmup_for_render =
+            synthetic_warmup &&
+            (render_active_now ||
+             render_scheduled_now ||
+             render_active.loadAcquire() != 0 ||
+             frame_mix_in_use);
+
+        if (GameHub::shouldDeferStoredFrame(
+                queue_depth_before_push,
+                submission_depth_limit,
+                synthetic_warmup,
+                defer_warmup_for_render)) {
             defer_to_pending = true;
         } else {
             const qint64 push_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
             pl_queue_push(placebo_queue, &src_frame);
+            frame = nullptr;
             const qint64 push_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
             logLatencyStats("pl_queue_push", push_end_us - push_begin_us);
             CHIAKI_NOISY_DEBUG().nospace()
@@ -4394,17 +4541,18 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
     }
 
     if (defer_to_pending) {
-        ChiakiFfmpegFrame deferred_frame = {
-            .frame = frame,
-            .pts = pts,
-            .duration = duration,
-            .recovered = false,
-        };
-        const bool stored = storePendingFrame(deferred_frame, true, synthetic_warmup);
-        if (!stored) {
-            av_frame_free(&frame);
+        const bool stored = GameHub::transferStoredFrameToPending(
+            frame,
+            pts,
+            duration,
+            [this, synthetic_warmup](ChiakiFfmpegFrame &deferred) {
+                return storePendingFrame(
+                    deferred, true, synthetic_warmup);
+            });
+
+        if (!stored)
             return false;
-        }
+
         if (!synthetic_warmup && !has_video && startup_video_visible_pending.loadAcquire() == 0)
             startup_video_visible_pending.storeRelease(1);
         if (queue_stored_frame_pending.fetchAndStoreRelaxed(1) == 0)
@@ -4413,25 +4561,6 @@ bool QmlMainWindow::queueStoredFrame(AVFrame *frame, double pts, float duration,
     }
 
     if (synthetic_warmup) {
-        bool warmup_render_pending_now = false;
-        {
-            QMutexLocker locker(&render_schedule_mutex);
-            warmup_render_pending_now = render_scheduled || render_pending;
-        }
-        if (render_active.loadAcquire() != 0 || render_scheduled_now || warmup_render_pending_now) {
-            ChiakiFfmpegFrame deferred_warmup_frame = {
-                .frame = frame,
-                .pts = pts,
-                .duration = duration,
-                .recovered = false,
-            };
-            if (!storePendingFrame(deferred_warmup_frame, true, true)) {
-                av_frame_free(&frame);
-                return false;
-            }
-            scheduleUpdate(false, UpdateRequestReason::PendingFrame);
-            return true;
-        }
         if (queue_stored_frame_pending.fetchAndStoreRelaxed(1) == 0) {
             if (stream_session_active.loadAcquire() != 0 && configuredFrameMixerEnabledForScheduling())
                 scheduleBufferedUpdate(UpdateRequestReason::QueueStoredFrame);
@@ -4497,6 +4626,10 @@ bool QmlMainWindow::applyResetSeedFrame(quint64 generation)
         QMutexLocker locker(&pending_frame_mutex);
         prunePendingFramesBeforeLocked(pts);
     }
+
+    GameHub::RenderFrameTag::markDerivedRole(
+        frame,
+        GameHub::RenderFrameRole::ResetSeed);
 
     return queueStoredFrame(frame, pts, duration, discard_frame);
 }
@@ -5260,125 +5393,7 @@ renderer_backend_ready:
     backend = new QmlBackend(settings, this, managed_stream);
     stats_overlay_widget = new StatsOverlayWidget(this, backend);
     connect(backend, &QmlBackend::sessionChanged, this, [this, exit_app_on_stream_exit](StreamSession *s) {
-        const bool preserve_startup_warmup = s && startup_warmup_preserve_next_session_change;
-        startup_warmup_preserve_next_session_change = false;
-        session = s;
-        stream_session_active.storeRelease(s ? 1 : 0);
-        startup_video_visible_generation.fetchAndAddRelaxed(1);
-        grab_input = 0;
-        if (session)
-            session->BlockInput(0);
-        // Only drain at session end (teardown): prevents frame_mix use-after-free.
-        // At session start draining would visibly freeze the connecting UI, so the
-        // queue reset below waits only for a render that is drawing queued frames.
-        if (!s)
-            drainRenderThread();
-        if (!preserve_startup_warmup) {
-            {
-                QMutexLocker locker(&direct_frame_mutex);
-                av_frame_free(&direct_pending_frame);
-                direct_frame_reset.storeRelease(1);
-            }
-            {
-                QMutexLocker locker(&placebo_state_mutex);
-                // pl_queue_reset frees the frames a render may still be drawing, so let that render
-                // finish with them first; that's far shorter than draining the render thread
-                QElapsedTimer frame_mix_wait;
-                frame_mix_wait.start();
-                while (frame_mix_in_use && frame_mix_wait.elapsed() < 1000) {
-                    locker.unlock();
-                    QThread::usleep(500);
-                    locker.relock();
-                }
-                if (frame_mix_in_use)
-                    qCWarning(chiakiGui) << "Resetting the frame queue while a render still uses it after waiting 1 s";
-                pl_queue_reset(placebo_queue);
-                placebo_queue_resets++;
-                queue_rollback_pending = false;
-                newest_queued_frame_pts = -1.0;
-            }
-            resetQueueDepthTracking();
-            {
-                QMutexLocker locker(&reset_seed_mutex);
-                if (reset_seed_frame)
-                    av_frame_free(&reset_seed_frame);
-                reset_seed_pts = 0.0;
-                reset_seed_duration = 0.0f;
-                reset_seed_generation = 0;
-            }
-            clearSnapshotFrame();
-            snapshot_generation.storeRelaxed(0);
-            pending_reset_snapshot_generation.storeRelaxed(0);
-            last_reset_snapshot_generation.storeRelaxed(0);
-            next_buffered_update_us = 0;
-            last_buffered_interval_us = 0;
-            buffered_timer_fired.storeRelease(0);
-            queue_pts_origin = -1.0;
-            setQueuePtsOriginCached(queue_pts_origin);
-            newest_queued_frame_pts = -1.0;
-            reset_seed_capture_active.storeRelease(0);
-            reset_seed_capture_generation.storeRelease(0);
-            playback_started = false;
-            ts_start = 0;
-            quick_begin_wait_last_us = 0;
-            quick_render_skip_next = 0;
-            queue_stored_frame_pending.storeRelease(0);
-            pending_frame_submission_active.storeRelease(0);
-            loading_transition_complete.storeRelease(0);
-            emit loadingTransitionCompleteChanged();
-            startup_video_visible_refresh_pending.storeRelease(0);
-            startup_first_real_frame_queued_pending_visibility.storeRelease(0);
-            {
-                QMutexLocker locker(&pending_frame_mutex);
-                clearPendingFrameStateLocked();
-            }
-            updatePendingFrameAge(0.0);
-            if (buffered_pace_thread)
-                buffered_pace_thread->disarm();
-            present_pace_timer_rearm.storeRelease(0);
-            if (present_pace_thread)
-                present_pace_thread->disarm();
-            last_swap_return_us.storeRelease(0);
-            deferred_present_in_flight.storeRelease(0);
-            schedule_frame_mixer_active.storeRelaxed(configuredFrameMixerEnabledForScheduling() ? 1 : 0);
-            if (has_video) {
-                has_video = false;
-                setCursor(Qt::ArrowCursor);
-                emit hasVideoChanged();
-            }
-            startup_video_visible_pending.storeRelease(0);
-        }
-        if(session && exit_app_on_stream_exit)
-        {
-            connect(session, &StreamSession::SessionQuit, qGuiApp, &QGuiApplication::quit);
-        }
-        if(!session)
-        {
-            {
-                QMutexLocker locker(&render_schedule_mutex);
-                render_scheduled = false;
-                render_pending = false;
-                render_pending_during_cycle.storeRelaxed(0);
-            }
-            update_pending.storeRelaxed(0);
-            armQuickNeedSync("session_disconnected");
-            quick_need_render.storeRelaxed(1);
-            setStreamMaxFPS(60);
-            setStreamWindowAdjustable(false);
-            if (managed_stream)
-                hide();
-            else if(qEnvironmentVariable("XDG_CURRENT_DESKTOP") != "gamescope")
-            {
-                if(!this->settings->GetGeometry().isEmpty())
-                {
-                    setGeometry(this->settings->GetGeometry());
-                    normalTime();
-                }
-                else
-                    showMaximized();
-            }
-            scheduleUpdate(true, UpdateRequestReason::SceneChanged);
-        }
+        beginSessionTransition(s, exit_app_on_stream_exit);
     });
     connect(backend, &QmlBackend::windowTypeUpdated, this, &QmlMainWindow::updateWindowType);
 
@@ -5457,6 +5472,344 @@ renderer_backend_ready:
     setZoomFactor(settings->GetZoomFactor());
 }
 
+void QmlMainWindow::beginSessionTransition(
+    StreamSession *s,
+    bool exit_app_on_stream_exit)
+{
+    Q_ASSERT(QThread::currentThread() ==
+             QGuiApplication::instance()->thread());
+
+    const bool already_pending =
+        session_transition_pending.loadAcquire() != 0;
+
+    session_transition_pending.storeRelease(1);
+
+    const auto generation = session_transition_state.begin();
+
+    session_transition_target = s;
+    session_transition_exit_app = exit_app_on_stream_exit;
+
+    session_transition_preserve_warmup =
+        !already_pending &&
+        s &&
+        startup_warmup_preserve_next_session_change;
+
+    startup_warmup_preserve_next_session_change = false;
+
+    // Invalidate visibility callbacks belonging to the old transition.
+    startup_video_visible_generation.fetchAndAddRelaxed(1);
+
+    if (!s) {
+        session = nullptr;
+        stream_session_active.storeRelease(0);
+    }
+
+    const bool same_thread =
+        quick_render &&
+        quick_render->thread() == QThread::currentThread();
+
+    const bool reentrant_render =
+        same_thread && render_active.loadAcquire() != 0;
+
+    // Preserve synchronous teardown and direct-stream initialization.
+    // Never synchronously drain a render from inside that same render.
+    if (!session_transition_completing &&
+        !session_transition_recovering &&
+        !reentrant_render &&
+        (!s || direct_stream || same_thread)) {
+
+        drainRenderThread();
+
+        if (!session_transition_state.acknowledge(generation))
+            return;
+        tryCompleteSessionTransition();
+        return;
+    }
+
+    // All previously dispatched rendering work precedes this barrier.
+    const bool accepted = GameHub::postSessionRenderBarrier(
+        quick_render,
+        this,
+        [this, generation]() {
+            if (!session_transition_state.acknowledge(generation))
+                return;
+            tryCompleteSessionTransition();
+        });
+
+    // A timeout detects a failed transition. It must never
+    // authorize cleanup while the renderer is still active.
+    constexpr int transition_timeout_ms = 5000;
+
+    QTimer::singleShot(
+        accepted ? transition_timeout_ms : 0,
+        this,
+        [this, generation, accepted]() {
+            recoverSessionTransition(generation, !accepted);
+        });
+}
+
+void QmlMainWindow::recoverSessionTransition(
+    GameHub::SessionTransitionState::Generation generation,
+    bool dispatch_failed)
+{
+    Q_ASSERT(QThread::currentThread() ==
+             QGuiApplication::instance()->thread());
+
+    if (session_transition_pending.loadAcquire() == 0 ||
+        session_transition_completing ||
+        !session_transition_state.requestRecovery(generation))
+        return;
+
+    const bool already_recovering =
+        session_transition_recovering;
+
+    session_transition_recovering = true;
+
+    const QPointer<StreamSession> failed_target =
+        session_transition_target;
+
+    // A late, genuine barrier may clean up this transition,
+    // but it must not activate the failed streaming session.
+    session_transition_target.clear();
+    session_transition_preserve_warmup = false;
+
+    const QString reason = dispatch_failed
+        ? tr("Failed to dispatch session transition barrier")
+        : tr("Session transition timed out");
+
+    qCCritical(chiakiGui)
+        << reason << "generation=" << generation;
+
+    // Do not repeatedly report or stop an already retiring session.
+    if (already_recovering && !failed_target)
+        return;
+
+    const QPointer<QmlMainWindow> window_guard(this);
+    const QPointer<QmlBackend> backend_guard(backend);
+
+    if (!backend_guard)
+        return;
+
+    const QString title =
+        tr("Renderer transition failed");
+
+    const QString message =
+        tr("The video renderer could not complete its transition. "
+           "The streaming session must be stopped safely. "
+           "Reason: %1").arg(reason);
+
+    QMetaObject::invokeMethod(
+        backend_guard.data(),
+        "sessionError",
+        Qt::DirectConnection,
+        Q_ARG(QString, title),
+        Q_ARG(QString, message));
+
+    // The error notification may synchronously change the session.
+    if (!window_guard || !backend_guard || !failed_target)
+        return;
+
+    if (session_transition_state.currentGeneration() != generation)
+        return;
+
+    // Never put the PS5 into rest mode after a renderer failure.
+    backend_guard->stopSession(false);
+}
+
+void QmlMainWindow::tryCompleteSessionTransition()
+{
+    Q_ASSERT(QThread::currentThread() ==
+             QGuiApplication::instance()->thread());
+
+    if (session_transition_pending.loadAcquire() == 0 ||
+        !session_transition_state.ready() ||
+        session_transition_completing ||
+        render_active.loadAcquire() != 0)
+        return;
+
+    // The render barrier prevents new deferred submissions.
+    // The worker will notify us when its final task completes.
+    if (deferred_swap_thread && !deferred_swap_thread->isIdle())
+        return;
+
+    if (deferred_present_in_flight.loadAcquire() != 0)
+        return;
+
+    {
+        QMutexLocker locker(&placebo_state_mutex);
+
+        if (frame_mix_in_use) {
+            qCCritical(chiakiGui)
+                << "Session transition refused: frame mix still in use";
+            return;
+        }
+    }
+
+    const auto generation = session_transition_state.currentGeneration();
+    StreamSession *target = session_transition_target.data();
+
+    const bool exit_app = session_transition_exit_app;
+    const bool preserve_warmup =
+        target && session_transition_preserve_warmup;
+
+    session_transition_target.clear();
+    session_transition_completing = true;
+
+    completeSessionTransition(
+        target,
+        exit_app,
+        preserve_warmup);
+
+    session_transition_completing = false;
+
+    // A newer session notification supersedes this completion.
+    if (!session_transition_state.finish(generation)) {
+        QMetaObject::invokeMethod(
+            this,
+            [this]() { tryCompleteSessionTransition(); },
+            Qt::QueuedConnection);
+        return;
+    }
+
+    session_transition_recovering = false;
+    session_transition_pending.storeRelease(0);
+
+    const bool resize_pending =
+        session_transition_resize_pending;
+
+    session_transition_resize_pending = false;
+
+    if (resize_pending && isExposed() && placebo_swapchain)
+        updateSwapchain();
+
+    armQuickNeedSync("session_transition_complete");
+    quick_need_render.storeRelaxed(1);
+    scheduleUpdate(true, UpdateRequestReason::SceneChanged);
+}
+
+void QmlMainWindow::completeSessionTransition(
+    StreamSession *s,
+    bool exit_app_on_stream_exit,
+    bool preserve_startup_warmup)
+{
+    session = s;
+    stream_session_active.storeRelease(s ? 1 : 0);
+    startup_video_visible_generation.fetchAndAddRelaxed(1);
+    grab_input = 0;
+    if (session)
+        session->BlockInput(0);
+    if (!preserve_startup_warmup) {
+        // Invalidate deferred reset requests from the previous session.
+        // The render barrier has already completed.
+        placebo_reset_throttle_generation.fetchAndAddRelaxed(1);
+        placebo_reset_pending.storeRelease(0);
+        placebo_reset_preserve_timeline.storeRelease(0);
+        last_placebo_reset_ts = 0;
+
+        {
+            QMutexLocker locker(&direct_frame_mutex);
+            av_frame_free(&direct_pending_frame);
+            direct_frame_reset.storeRelease(1);
+        }
+        {
+            QMutexLocker locker(&placebo_state_mutex);
+            // The transition gate and render barrier guarantee that
+            // the queue is no longer being used by the renderer.
+            Q_ASSERT(!frame_mix_in_use);
+            {
+                GameHub::ScopedPlaceboDiscardContext discard_context(
+                    this,
+                    GameHub::PlaceboDiscardContext::SessionReset);
+                pl_queue_reset(placebo_queue);
+            }
+            placebo_queue_resets++;
+            queue_rollback_pending = false;
+            newest_queued_frame_pts = -1.0;
+        }
+        resetQueueDepthTracking();
+        {
+            QMutexLocker locker(&reset_seed_mutex);
+            if (reset_seed_frame)
+                av_frame_free(&reset_seed_frame);
+            reset_seed_pts = 0.0;
+            reset_seed_duration = 0.0f;
+            reset_seed_generation = 0;
+        }
+        clearSnapshotFrame();
+        snapshot_generation.storeRelaxed(0);
+        pending_reset_snapshot_generation.storeRelaxed(0);
+        last_reset_snapshot_generation.storeRelaxed(0);
+        next_buffered_update_us = 0;
+        last_buffered_interval_us = 0;
+        buffered_timer_fired.storeRelease(0);
+        queue_pts_origin = -1.0;
+        setQueuePtsOriginCached(queue_pts_origin);
+        newest_queued_frame_pts = -1.0;
+        reset_seed_capture_active.storeRelease(0);
+        reset_seed_capture_generation.storeRelease(0);
+        playback_started = false;
+        ts_start = 0;
+        quick_begin_wait_last_us = 0;
+        quick_render_skip_next = 0;
+        queue_stored_frame_pending.storeRelease(0);
+        pending_frame_submission_active.storeRelease(0);
+        loading_transition_complete.storeRelease(0);
+        emit loadingTransitionCompleteChanged();
+        startup_video_visible_refresh_pending.storeRelease(0);
+        startup_first_real_frame_queued_pending_visibility.storeRelease(0);
+        {
+            QMutexLocker locker(&pending_frame_mutex);
+            clearPendingFrameStateLocked();
+        }
+        updatePendingFrameAge(0.0);
+        if (buffered_pace_thread)
+            buffered_pace_thread->disarm();
+        present_pace_timer_rearm.storeRelease(0);
+        if (present_pace_thread)
+            present_pace_thread->disarm();
+        last_swap_return_us.storeRelease(0);
+        deferred_present_in_flight.storeRelease(0);
+        schedule_frame_mixer_active.storeRelaxed(configuredFrameMixerEnabledForScheduling() ? 1 : 0);
+        if (has_video) {
+            has_video = false;
+            setCursor(Qt::ArrowCursor);
+            emit hasVideoChanged();
+        }
+        startup_video_visible_pending.storeRelease(0);
+    }
+    if(session && exit_app_on_stream_exit)
+    {
+        connect(session, &StreamSession::SessionQuit, qGuiApp, &QGuiApplication::quit);
+    }
+    if(!session)
+    {
+        {
+            QMutexLocker locker(&render_schedule_mutex);
+            render_scheduled = false;
+            render_pending = false;
+            render_pending_during_cycle.storeRelaxed(0);
+        }
+        update_pending.storeRelaxed(0);
+        armQuickNeedSync("session_disconnected");
+        quick_need_render.storeRelaxed(1);
+        setStreamMaxFPS(60);
+        setStreamWindowAdjustable(false);
+        if (managed_stream)
+            hide();
+        else if(qEnvironmentVariable("XDG_CURRENT_DESKTOP") != "gamescope")
+        {
+            if(!this->settings->GetGeometry().isEmpty())
+            {
+                setGeometry(this->settings->GetGeometry());
+                normalTime();
+            }
+            else
+                showMaximized();
+        }
+        scheduleUpdate(true, UpdateRequestReason::SceneChanged);
+    }
+}
+
 void QmlMainWindow::drainRenderThread()
 {
     drainDeferredSwaps();
@@ -5469,6 +5822,10 @@ void QmlMainWindow::drainRenderThread()
 
     // Wait for queued render work to finish before tearing down libplacebo stuff which can cause crash on closing stream
     QMetaObject::invokeMethod(quick_render, []() {}, Qt::BlockingQueuedConnection);
+
+    // The last render may have submitted another deferred presentation
+    // after the initial drain.
+    drainDeferredSwaps();
 }
 
 void QmlMainWindow::normalTime()
@@ -5515,6 +5872,9 @@ void QmlMainWindow::fullscreenTime()
 void QmlMainWindow::update()
 {
     Q_ASSERT(QThread::currentThread() == QGuiApplication::instance()->thread());
+
+    if (session_transition_pending.loadAcquire() != 0)
+        return;
 
     {
         QMutexLocker locker(&render_schedule_mutex);
@@ -5946,6 +6306,9 @@ void QmlMainWindow::finalizeDeferredPresentIfIdle()
 
 void QmlMainWindow::completeStartupVideoVisibility(quint64 generation)
 {
+    if (session_transition_pending.loadAcquire() != 0)
+        return;
+
     if (startup_video_visible_generation.loadAcquire() != generation)
         return;
     if (startup_video_visible_pending.fetchAndStoreRelaxed(0) == 0)
@@ -6326,6 +6689,12 @@ void QmlMainWindow::resizeSwapchain()
 void QmlMainWindow::updateSwapchain()
 {
     Q_ASSERT(QThread::currentThread() == QGuiApplication::instance()->thread());
+
+    if (session_transition_pending.loadAcquire() != 0) {
+        session_transition_resize_pending = true;
+        return;
+    }
+
     const qint64 update_swapchain_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
 
     quick_item->setSize(size());
@@ -6587,7 +6956,8 @@ void QmlMainWindow::handleVulkanRendererFallback(const QString &title, const QSt
 void QmlMainWindow::render()
 {
     Q_ASSERT(QThread::currentThread() == render_thread);
-    if (vulkan_device_lost.loadAcquire() != 0) {
+    if (session_transition_pending.loadAcquire() != 0 ||
+        vulkan_device_lost.loadAcquire() != 0) {
         QMutexLocker locker(&render_schedule_mutex);
         render_scheduled = false;
         render_pending = false;
@@ -6651,6 +7021,16 @@ void QmlMainWindow::render()
         ~RenderActiveGuard()
         {
             flag.storeRelease(0);
+
+            if (self->session_transition_pending.loadAcquire() != 0) {
+                QMetaObject::invokeMethod(
+                    self,
+                    [window = self]() {
+                        window->tryCompleteSessionTransition();
+                    },
+                    Qt::QueuedConnection);
+            }
+
             const qint64 render_idle_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
             self->last_render_idle_us.storeRelease(render_idle_us);
             bool render_pending_now = false;
@@ -6934,13 +7314,47 @@ void QmlMainWindow::render()
             pl_avframe_params avparams = {};
             avparams.frame = incoming;
             avparams.tex = placebo_tex.data();
-            if (!pl_map_avframe_ex(placeboGpu(), &direct_frame, &avparams)) {
+
+            auto telemetry =
+                GameHub::RenderFrameTag::telemetryFor(incoming);
+
+            auto *operations = telemetry
+                ? GameHub::renderOperationsForRole(
+                      telemetry->render,
+                      GameHub::RenderFrameTag::roleFor(incoming))
+                : nullptr;
+
+            if (operations)
+                GameHub::recordRenderMappingAttempt(
+                    *operations,
+                    GameHub::RenderMappingPath::Direct);
+
+            const bool mapped =
+                pl_map_avframe_ex(placeboGpu(), &direct_frame, &avparams);
+
+            if (operations)
+                GameHub::recordRenderMappingOutcome(
+                    *operations,
+                    GameHub::RenderMappingPath::Direct,
+                    mapped,
+                    mapped ? direct_frame.num_planes : 0);
+
+            if (!mapped) {
+
                 qCWarning(chiakiGui) << "Failed to map direct video frame";
                 pl_unmap_avframe(placeboGpu(), &direct_frame);
                 direct_frame = {};
-                if (backend && backend->zeroCopy())
+
+                if (backend && backend->zeroCopy()) {
+                    if (operations)
+                        GameHub::recordRenderMappingFallback(
+                            *operations,
+                            GameHub::RenderMappingPath::Direct);
+
                     backend->disableZeroCopy();
+                }
             }
+
             av_frame_free(&incoming);
         }
         direct_render_frame = direct_frame;
@@ -6954,7 +7368,12 @@ void QmlMainWindow::render()
         TimedMutexLocker locker(placebo_state_mutex, "render_queue_update");
         queue_depth_before_update = pl_queue_num_frames(placebo_queue);
         const qint64 queue_update_work_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-        queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
+        {
+            GameHub::ScopedPlaceboDiscardContext discard_context(
+                this,
+                GameHub::PlaceboDiscardContext::Update);
+            queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
+        }
         queue_depth_cached.storeRelease(pl_queue_num_frames(placebo_queue));
         const qint64 queue_update_work_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         if (queue_update_work_end_us >= queue_update_work_begin_us) {
@@ -6980,7 +7399,12 @@ void QmlMainWindow::render()
                     ts_start = now_us;
                     playback_started = true;
                 }
-                queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
+                {
+                    GameHub::ScopedPlaceboDiscardContext discard_context(
+                        this,
+                        GameHub::PlaceboDiscardContext::Update);
+                    queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
+                }
                 queue_depth_cached.storeRelease(pl_queue_num_frames(placebo_queue));
             }
             const qint64 kept_enqueue_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
@@ -7031,7 +7455,12 @@ void QmlMainWindow::render()
                 qparams.pts = playback_started && ts_refresh > ts_start
                     ? (double)(ts_refresh - ts_start) / 1000000.0 + vsync_duration - kPtsStaleMarginS
                     : 0.0;
-                queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
+                {
+                    GameHub::ScopedPlaceboDiscardContext discard_context(
+                        this,
+                        GameHub::PlaceboDiscardContext::Update);
+                    queue_status = pl_queue_update(placebo_queue, &frame_mix, &qparams);
+                }
                 queue_depth_cached.storeRelease(pl_queue_num_frames(placebo_queue));
                 frame_mix_resets = placebo_queue_resets;
             }

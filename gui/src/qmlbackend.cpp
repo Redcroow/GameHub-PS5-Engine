@@ -7,6 +7,8 @@
 #include "qmlbackend.h"
 #include "gamehub_decoder_telemetry.h"
 #include "gamehub_owned_frame.h"
+#include "gamehub_frame_delivery_guard.h"
+#include "gamehub_render_frame_tag.h"
 #include <qtlogadapter.h>
 #include "qmlsettings.h"
 #include "qmlmainwindow.h"
@@ -491,9 +493,9 @@ void QmlBackend::teardownSession()
 
     GameHub::SetQtLogDestination(nullptr);
 
-    // Invalidate queued managed deliveries before the worker barrier.
-    if (managed_stream)
-        managed_frame_generation.fetchAndAddOrdered(1);
+    // Invalidate queued frame deliveries before the worker barrier,
+    // regardless of the presentation mode.
+    frame_delivery_generation.fetchAndAddOrdered(1);
     // 1) Stop any new signal deliveries from the session, most importantly the
     //    frame-thread FfmpegFrameAvailable handler.
     session->disconnect();
@@ -1015,7 +1017,8 @@ void QmlBackend::startSession(bool emit_session_changed)
         session->Start();
     } catch (const Exception &e) {
         if (window) {
-            window->resetPlaceboQueue();
+            // Session teardown owns the graphical queue cleanup.
+            // Do not reset a queue potentially used by the renderer.
             window->requestOverlayUpdate();
         }
         if(managed_stream && !session_info.duid.isEmpty()) {
@@ -1296,10 +1299,25 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         return;
     }
 
-    const quint64 frame_generation = managed_frame_generation.loadAcquire();
+    const quint64 frame_generation = frame_delivery_generation.loadAcquire();
+    const QPointer<QmlBackend> delivery_backend(this);
     auto decoder_telemetry = std::make_shared<GameHub::DecoderTelemetry>();
-    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer, frame_generation, decoder_telemetry]() {
-        if (managed_stream && managed_frame_generation.loadAcquire() != frame_generation) {
+
+    std::shared_ptr<GameHub::RenderFrameTag> render_frame_tag;
+
+    try
+    {
+        render_frame_tag =
+            std::make_shared<GameHub::RenderFrameTag>(
+                decoder_telemetry);
+    }
+    catch (const std::bad_alloc &)
+    {
+        qCWarning(chiakiGui)
+            << "Render frame telemetry metadata allocation failed";
+    }
+    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer, frame_generation, decoder_telemetry, render_frame_tag, delivery_backend]() {
+        if (frame_delivery_generation.loadAcquire() != frame_generation) {
             decoder_telemetry->handoff.stale_frame_callbacks.add();
             return;
         }
@@ -1349,6 +1367,11 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             frame.recovered = true;
         }
 
+        GameHub::attachRenderFrameTag(
+            render_frame_tag.get(),
+            frame.frame,
+            decoder_telemetry->render);
+
         const qint64 delivery_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         QmlMainWindow *target_window = window;
 
@@ -1359,10 +1382,13 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         if (managed_stream) {
             decoder_telemetry->handoff.dispatch_attempts.add();
             const bool accepted = QMetaObject::invokeMethod(managed_frame_context,
-                [this, target_window, owned, frame_generation, frames_lost, delivery_us, decoder_telemetry]() {
+                [this, target_window, owned, frame_generation, frames_lost, delivery_us, decoder_telemetry, delivery_backend]() {
                     owned->lifecycle.beginCallback();
 
-                    if (managed_frame_generation.loadAcquire() != frame_generation) {
+                    if (!GameHub::isCurrentFrameDelivery(
+                            delivery_backend,
+                            &QmlBackend::frame_delivery_generation,
+                            frame_generation)) {
                         decoder_telemetry->handoff.stale_dispatch_frames.add();
                         return;
                     }
@@ -1370,6 +1396,16 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
                     // including cancellation and stale-session protection.
                     if (!target_window->isVisible())
                         emit managedFramePrepared();
+
+                    // The reveal signal may synchronously change the session.
+                    if (!GameHub::isCurrentFrameDelivery(
+                            delivery_backend,
+                            &QmlBackend::frame_delivery_generation,
+                            frame_generation)) {
+                        decoder_telemetry->handoff.stale_dispatch_frames.add();
+                        return;
+                    }
+
                     if (!target_window->isVisible()) {
                         decoder_telemetry->handoff.reveal_refused_frames.add();
                         return; // OwnedFrame releases the frame if reveal was refused.
@@ -1384,8 +1420,16 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         decoder_telemetry->handoff.dispatch_attempts.add();
         const bool accepted = QMetaObject::invokeMethod(
             target_window,
-            [target_window, owned, frames_lost, delivery_us, decoder_telemetry]() {
+            [target_window, owned, frames_lost, delivery_us, decoder_telemetry, frame_generation, delivery_backend]() {
                 owned->lifecycle.beginCallback();
+
+                if (!GameHub::isCurrentFrameDelivery(
+                        delivery_backend,
+                        &QmlBackend::frame_delivery_generation,
+                        frame_generation)) {
+                    decoder_telemetry->handoff.stale_dispatch_frames.add();
+                    return;
+                }
 
                 auto delivery = owned->take();
 
@@ -1397,7 +1441,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 
     StreamSession *session_for_connections = session;
     connect(session, &StreamSession::SessionQuit, this, [this, session_for_connections, frame_generation](ChiakiQuitReason reason, const QString &reason_str) {
-        if ((managed_stream && managed_frame_generation.loadAcquire() != frame_generation) || session != session_for_connections)
+        if ((managed_stream && frame_delivery_generation.loadAcquire() != frame_generation) || session != session_for_connections)
             return;
 
         if (chiaki_quit_reason_is_error(reason) && !(managed_stream &&
@@ -1435,7 +1479,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     });
 
     connect(session, &StreamSession::LoginPINRequested, this, [this, initial_pin = connect_info.initial_login_pin, frame_generation](bool incorrect) {
-        if (managed_stream && (managed_frame_generation.loadAcquire() != frame_generation || !session))
+        if (managed_stream && (frame_delivery_generation.loadAcquire() != frame_generation || !session))
             return;
         if (!initial_pin.isEmpty() && incorrect == false)
             session->SetLoginPIN(initial_pin);
@@ -1444,7 +1488,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     });
 
     connect(session, &StreamSession::DataHolepunchProgress, this, [this, session_for_connections, frame_generation](bool finished) {
-        if(managed_stream && (managed_frame_generation.loadAcquire() != frame_generation || session != session_for_connections))
+        if(managed_stream && (frame_delivery_generation.loadAcquire() != frame_generation || session != session_for_connections))
             return;
         if(finished)
         {
@@ -1455,7 +1499,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     });
 
     connect(session, &StreamSession::NicknameReceived, this, [this, frame_generation](QString nickname) {
-        if (!managed_stream || managed_frame_generation.loadAcquire() == frame_generation)
+        if (!managed_stream || frame_delivery_generation.loadAcquire() == frame_generation)
             checkNickname(nickname);
     });
 
@@ -1473,7 +1517,7 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         });
 
     connect(session, &StreamSession::ConnectedChanged, this, [this, session_for_connections, frame_generation]() {
-        if ((managed_stream && managed_frame_generation.loadAcquire() != frame_generation) || session != session_for_connections)
+        if ((managed_stream && frame_delivery_generation.loadAcquire() != frame_generation) || session != session_for_connections)
             return;
 
         if (session_for_connections->IsConnected())

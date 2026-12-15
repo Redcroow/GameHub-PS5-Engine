@@ -413,12 +413,124 @@ struct FrameHandoffStats
     }
 };
 
+// Cumulative rendering telemetry for one streaming session.
+// Counters can be updated by the GUI and rendering threads.
+// Frame events are attributed to their original session.
+struct RenderOperationStats
+{
+    // Direct rendering path.
+    SaturatingTelemetryCounter direct_pending_replaced;
+
+    // Buffered rendering path.
+    SaturatingTelemetryCounter pending_stale_dropped;
+    SaturatingTelemetryCounter pending_stale_rejected;
+    SaturatingTelemetryCounter pending_overflow_dropped;
+    SaturatingTelemetryCounter pending_overflow_replaced;
+    SaturatingTelemetryCounter pending_overflow_evicted;
+    SaturatingTelemetryCounter pending_rollback_pruned;
+    SaturatingTelemetryCounter stored_stale_dropped;
+
+    // Frames rejected during a session transition.
+    SaturatingTelemetryCounter session_transition_rejected;
+
+    // Queued libplacebo mapping operations.
+    SaturatingTelemetryCounter queue_map_attempts;
+    SaturatingTelemetryCounter queue_map_successes;
+    SaturatingTelemetryCounter queue_map_failures;
+    SaturatingTelemetryCounter queue_map_no_planes;
+    SaturatingTelemetryCounter queue_zero_copy_fallback_requests;
+
+    // Direct rendering mapping operations.
+    SaturatingTelemetryCounter direct_map_attempts;
+    SaturatingTelemetryCounter direct_map_successes;
+    SaturatingTelemetryCounter direct_map_failures;
+    SaturatingTelemetryCounter direct_map_no_planes;
+    SaturatingTelemetryCounter direct_zero_copy_fallback_requests;
+
+    // Discard callbacks classified by their execution context.
+    SaturatingTelemetryCounter queue_discard_update;
+    SaturatingTelemetryCounter queue_discard_timeline_reset;
+    SaturatingTelemetryCounter queue_discard_requested_reset;
+    SaturatingTelemetryCounter queue_discard_session_reset;
+    SaturatingTelemetryCounter queue_discard_destroy;
+    SaturatingTelemetryCounter queue_discard_unclassified;
+};
+
+struct RenderStats : RenderOperationStats
+{
+    // Metadata attachment outcomes.
+    SaturatingTelemetryCounter tag_attached;
+    SaturatingTelemetryCounter tag_occupied;
+    SaturatingTelemetryCounter tag_unavailable;
+    SaturatingTelemetryCounter tag_missing_frame;
+
+    // Derived frame metadata failures.
+    SaturatingTelemetryCounter derived_tag_failures;
+
+    // Separate operation counters for derived frames.
+    RenderOperationStats replay;
+    RenderOperationStats reset_seed;
+};
+
+enum class RenderMappingPath
+{
+    Queued,
+    Direct
+};
+
+inline void recordRenderMappingAttempt(
+    RenderOperationStats &stats,
+    RenderMappingPath path) noexcept
+{
+    if (path == RenderMappingPath::Direct)
+        stats.direct_map_attempts.add();
+    else
+        stats.queue_map_attempts.add();
+}
+
+inline void recordRenderMappingOutcome(
+    RenderOperationStats &stats,
+    RenderMappingPath path,
+    bool mapped,
+    int planes) noexcept
+{
+    if (path == RenderMappingPath::Direct)
+    {
+        if (!mapped)
+            stats.direct_map_failures.add();
+        else if (planes <= 0)
+            stats.direct_map_no_planes.add();
+        else
+            stats.direct_map_successes.add();
+    }
+    else
+    {
+        if (!mapped)
+            stats.queue_map_failures.add();
+        else if (planes <= 0)
+            stats.queue_map_no_planes.add();
+        else
+            stats.queue_map_successes.add();
+    }
+}
+
+inline void recordRenderMappingFallback(
+    RenderOperationStats &stats,
+    RenderMappingPath path) noexcept
+{
+    if (path == RenderMappingPath::Direct)
+        stats.direct_zero_copy_fallback_requests.add();
+    else
+        stats.queue_zero_copy_fallback_requests.add();
+}
+
 struct DecoderTelemetry
 {
     DecoderDeliveryStats delivery;
     DecoderFramePtsStats pts;
     FramePreparationStats preparation;
     FrameHandoffStats handoff;
+    RenderStats render;
 };
 
 // One lifecycle per dispatched frame.

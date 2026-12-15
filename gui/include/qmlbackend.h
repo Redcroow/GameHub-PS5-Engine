@@ -311,7 +311,7 @@ private:
     QFuture<void> managed_remote_stop;
     QFutureWatcher<void> managed_remote_cleanup;
     QPointer<StreamSession> managed_retiring_session;
-    QAtomicInteger<quint64> managed_frame_generation{0};
+    QAtomicInteger<quint64> frame_delivery_generation{0};
     QObject *managed_frame_context = nullptr;
     StreamSession *session = {};
     QThread *frame_thread = {};

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QPointer>
+#include "gamehub_session_transition_state.h"
 #include "streamsession.h"
 #include "settings.h"
 
@@ -231,6 +233,17 @@ private:
     void destroySwapchain();
     void resizeSwapchain();
     void updateSwapchain();
+    void beginSessionTransition(
+        StreamSession *s,
+        bool exit_app_on_stream_exit);
+    void tryCompleteSessionTransition();
+    void recoverSessionTransition(
+        GameHub::SessionTransitionState::Generation generation,
+        bool dispatch_failed);
+    void completeSessionTransition(
+        StreamSession *s,
+        bool exit_app_on_stream_exit,
+        bool preserve_startup_warmup);
     void drainRenderThread();
     void sync();
     void beginFrame();
@@ -286,6 +299,21 @@ private:
     // frame_mix points at frames owned by placebo_queue, and pl_queue_reset frees them, so
     // render() marks the mix in use until it returns; both guarded by placebo_state_mutex
     bool frame_mix_in_use = false;
+
+    // Suspend new frame submissions and render cycles
+    // while a session transition is being completed.
+    QAtomicInteger<int> session_transition_pending = 0;
+
+    // GUI-thread-only deferred swapchain resize.
+    bool session_transition_resize_pending = false;
+
+    // Session transition coordination: GUI thread only.
+    GameHub::SessionTransitionState session_transition_state;
+    QPointer<StreamSession> session_transition_target;
+    bool session_transition_exit_app = false;
+    bool session_transition_preserve_warmup = false;
+    bool session_transition_completing = false;
+    bool session_transition_recovering = false;
     // A timestamp rollback that arrived while frame_mix was in use; the next stored frame resets
     // the queue for it. Guarded by placebo_state_mutex
     bool queue_rollback_pending = false;

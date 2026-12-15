@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 
 #include <chiaki/videoreceiver.h>
+#include "gamehub_video_loss_impl.h"
 #include <chiaki/time.h>
 #include "../include/chiaki/session.h"
 
@@ -55,6 +56,7 @@ CHIAKI_EXPORT void chiaki_video_receiver_init(ChiakiVideoReceiver *video_receive
 
 	video_receiver->frames_lost = 0;
 	video_receiver->frames_lost_total = 0;
+	gamehub_video_sequence_reset(&video_receiver->sequence_tracker);
 	memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
 	chiaki_bitstream_init(&video_receiver->bitstream, video_receiver->log, video_receiver->session->connect_info.video_profile.codec);
 	chiaki_mutex_init(&video_receiver->waiting_for_idr_mutex, false);
@@ -120,6 +122,18 @@ CHIAKI_EXPORT int32_t chiaki_video_receiver_get_frames_lost_total(ChiakiVideoRec
 	total = video_receiver->frames_lost_total;
 	chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
 	return total;
+}
+
+CHIAKI_EXPORT uint64_t chiaki_video_receiver_get_sequence_missing_total(
+        ChiakiVideoReceiver *video_receiver)
+{
+    chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+
+    uint64_t total = video_receiver->sequence_tracker.missing_total;
+
+    chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
+
+    return total;
 }
 
 CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_receiver, ChiakiVideoProfile *profiles, size_t profiles_count)
@@ -199,6 +213,12 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
 		}
 
 		video_receiver->frame_index_cur = frame_index;
+
+		// Track missing sequence indices independently of legacy losses.
+		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+		gamehub_video_sequence_observe(
+				&video_receiver->sequence_tracker, frame_index);
+		chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
 		err = chiaki_frame_processor_alloc_frame(&video_receiver->frame_processor, packet);
 		if(err != CHIAKI_ERR_SUCCESS)
 			CHIAKI_LOGW(video_receiver->log, "Video receiver could not allocate frame for packet.");

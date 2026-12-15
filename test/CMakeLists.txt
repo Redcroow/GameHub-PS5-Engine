@@ -92,3 +92,45 @@ add_test(NAME gamehub-remote-wait COMMAND gamehub-remote-wait-test)
 add_executable(gamehub-time-test gamehub_time_test.c)
 target_link_libraries(gamehub-time-test PRIVATE chiaki-lib)
 add_test(NAME gamehub-monotonic-time COMMAND gamehub-time-test)
+
+# GameHub video sequence loss regression tests.
+add_executable(gamehub-video-loss-test
+    gamehub_video_loss_test.c
+)
+
+target_include_directories(gamehub-video-loss-test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../lib/include"
+)
+
+target_compile_features(gamehub-video-loss-test
+    PRIVATE c_std_11
+)
+
+add_test(NAME gamehub-video-loss
+         COMMAND gamehub-video-loss-test)
+
+# GameHub VideoReceiver integration tests with isolated transport.
+add_executable(gamehub-video-receiver-test
+    gamehub_video_receiver_test.c
+    ../lib/src/videoreceiver.c
+)
+
+target_compile_features(gamehub-video-receiver-test
+    PRIVATE c_std_11
+)
+
+target_compile_definitions(gamehub-video-receiver-test PRIVATE
+    stream_connection_send_corrupt_frame=gamehub_test_send_corrupt_frame
+    stream_connection_send_idr_request=gamehub_test_send_idr_request
+)
+
+target_link_libraries(gamehub-video-receiver-test
+    PRIVATE chiaki-lib
+)
+
+add_test(NAME gamehub-video-receiver
+         COMMAND gamehub-video-receiver-test)
+
+set_tests_properties(gamehub-video-receiver PROPERTIES
+    TIMEOUT 20
+)

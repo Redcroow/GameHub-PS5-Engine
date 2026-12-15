@@ -21,6 +21,7 @@ set(HEADER_FILES
 		include/chiaki/audiosender.h
 		include/chiaki/video.h
 		include/chiaki/videoreceiver.h
+		include/chiaki/gamehub_video_loss.h
 		include/chiaki/frameprocessor.h
 		include/chiaki/packetstats.h
 		include/chiaki/seqnum.h
@@ -67,6 +68,7 @@ set(SOURCE_FILES
 		src/audioreceiver.c
 		src/audiosender.c
 		src/videoreceiver.c
+		src/gamehub_video_loss_impl.h
 		src/frameprocessor.c
 		src/packetstats.c
 		src/discovery.c

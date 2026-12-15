@@ -364,6 +364,11 @@ if(CHIAKI_ENABLE_TESTS)
             "FAKE_BRIDGE_;87654321;192[.]0[.]2[.]123;2001:db8:0:0:0:0:0:42"
         )
     endif()
+    if(TARGET gamehub-decoder-telemetry-test)
+        add_test(NAME gamehub-decoder-telemetry
+                 COMMAND gamehub-decoder-telemetry-test)
+    endif()
+
     if(TARGET gamehub-session-log-test)
         add_test(NAME gamehub-session-logs
                  COMMAND gamehub-session-log-test)

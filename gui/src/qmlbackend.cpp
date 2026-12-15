@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "qmlbackend.h"
+#include "gamehub_decoder_telemetry.h"
 #include <qtlogadapter.h>
 #include "qmlsettings.h"
 #include "qmlmainwindow.h"
@@ -54,51 +55,24 @@ static bool detailedVerboseTelemetryEnabled()
 
 #define CHIAKI_NOISY_DEBUG() if (!detailedVerboseTelemetryEnabled()) {} else qCDebug(chiakiGui)
 
-static void logDecoderDeliveryStats(qint64 now_us, int32_t frames_lost, bool recovered)
+static void logDecoderDeliveryStats(
+    GameHub::DecoderDeliveryStats &stats,
+    qint64 now_us,
+    int32_t frames_lost,
+    bool recovered)
 {
-    static qint64 last_sample_us = 0;
-    static qint64 last_log_us = 0;
-    static qint64 min_interval_us = 0;
-    static qint64 max_interval_us = 0;
-    static qint64 sum_interval_us = 0;
-    static int samples = 0;
-    static int lost_samples = 0;
-    static int recovered_samples = 0;
+    if (!stats.record(now_us, frames_lost, recovered))
+        return;
 
-    if (frames_lost > 0)
-        lost_samples += frames_lost;
-    if (recovered)
-        recovered_samples++;
+    CHIAKI_NOISY_DEBUG().nospace()
+        << "[decode] arrival interval_us_min=" << stats.min_interval_us
+        << " interval_us_max=" << stats.max_interval_us
+        << " interval_us_avg=" << (stats.sum_interval_us / stats.samples)
+        << " frames_lost=" << stats.lost_samples
+        << " recovered=" << stats.recovered_samples
+        << " samples=" << stats.samples;
 
-    if (last_sample_us != 0) {
-        const qint64 interval_us = now_us - last_sample_us;
-        if (min_interval_us == 0 || interval_us < min_interval_us)
-            min_interval_us = interval_us;
-        if (interval_us > max_interval_us)
-            max_interval_us = interval_us;
-        sum_interval_us += interval_us;
-        samples++;
-    }
-    last_sample_us = now_us;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[decode] arrival interval_us_min=" << min_interval_us
-            << " interval_us_max=" << max_interval_us
-            << " interval_us_avg=" << (sum_interval_us / samples)
-            << " frames_lost=" << lost_samples
-            << " recovered=" << recovered_samples
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_interval_us = 0;
-        max_interval_us = 0;
-        sum_interval_us = 0;
-        samples = 0;
-        lost_samples = 0;
-        recovered_samples = 0;
-    }
+    stats.resetWindow(now_us);
 }
 
 static void logDecoderHandoffStats(qint64 now_us, qint64 handoff_us, double pts)
@@ -140,56 +114,25 @@ static void logDecoderHandoffStats(qint64 now_us, qint64 handoff_us, double pts)
     }
 }
 
-static void logDecoderFramePtsStats(qint64 now_us, double pts, float duration)
+static void logDecoderFramePtsStats(
+    GameHub::DecoderFramePtsStats &stats,
+    qint64 now_us,
+    double pts,
+    float duration)
 {
-    static qint64 last_log_us = 0;
-    static double last_pts = -1.0;
-    static qint64 min_interval_us = 0;
-    static qint64 max_interval_us = 0;
-    static qint64 sum_interval_us = 0;
-    static qint64 min_duration_us = 0;
-    static qint64 max_duration_us = 0;
-    static qint64 sum_duration_us = 0;
-    static int samples = 0;
+    if (!stats.record(now_us, pts, duration))
+        return;
 
-    if (last_pts >= 0.0) {
-        const qint64 interval_us = static_cast<qint64>((pts - last_pts) * 1000000.0 + 0.5);
-        if (min_interval_us == 0 || interval_us < min_interval_us)
-            min_interval_us = interval_us;
-        if (interval_us > max_interval_us)
-            max_interval_us = interval_us;
-        sum_interval_us += interval_us;
-        samples++;
-    }
-    last_pts = pts;
+    CHIAKI_NOISY_DEBUG().nospace()
+        << "[decode] pts interval_us_min=" << stats.min_interval_us
+        << " interval_us_max=" << stats.max_interval_us
+        << " interval_us_avg=" << (stats.sum_interval_us / stats.samples)
+        << " duration_us_min=" << stats.min_duration_us
+        << " duration_us_max=" << stats.max_duration_us
+        << " duration_us_avg=" << (stats.sum_duration_us / stats.samples)
+        << " samples=" << stats.samples;
 
-    const qint64 duration_us = static_cast<qint64>(duration * 1000000.0 + 0.5);
-    if (min_duration_us == 0 || duration_us < min_duration_us)
-        min_duration_us = duration_us;
-    if (duration_us > max_duration_us)
-        max_duration_us = duration_us;
-    sum_duration_us += duration_us;
-
-    if (last_log_us == 0)
-        last_log_us = now_us;
-    else if (now_us - last_log_us >= 1000000 && samples > 0) {
-        CHIAKI_NOISY_DEBUG().nospace()
-            << "[decode] pts interval_us_min=" << min_interval_us
-            << " interval_us_max=" << max_interval_us
-            << " interval_us_avg=" << (sum_interval_us / samples)
-            << " duration_us_min=" << min_duration_us
-            << " duration_us_max=" << max_duration_us
-            << " duration_us_avg=" << (sum_duration_us / samples)
-            << " samples=" << samples;
-        last_log_us = now_us;
-        min_interval_us = 0;
-        max_interval_us = 0;
-        sum_interval_us = 0;
-        min_duration_us = 0;
-        max_duration_us = 0;
-        sum_duration_us = 0;
-        samples = 0;
-    }
+    stats.resetWindow(now_us);
 }
 
 static inline bool frame_has_planes(const AVFrame *frame)
@@ -1344,7 +1287,8 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     }
 
     const quint64 frame_generation = managed_frame_generation.loadAcquire();
-    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer, frame_generation]() {
+    auto decoder_telemetry = std::make_shared<GameHub::DecoderTelemetry>();
+    connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer, frame_generation, decoder_telemetry]() {
         if (managed_stream && managed_frame_generation.loadAcquire() != frame_generation)
             return;
         ChiakiFfmpegDecoder *decoder = session->GetFfmpegDecoder();
@@ -1356,8 +1300,14 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         ChiakiFfmpegFrame frame = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
         if (!frame.frame)
             return;
-        logDecoderDeliveryStats(static_cast<qint64>(chiaki_time_now_monotonic_us()), frames_lost, frame.recovered);
-        logDecoderFramePtsStats(static_cast<qint64>(chiaki_time_now_monotonic_us()), frame.pts, frame.duration);
+        logDecoderDeliveryStats(
+            decoder_telemetry->delivery,
+            static_cast<qint64>(chiaki_time_now_monotonic_us()),
+            frames_lost, frame.recovered);
+        logDecoderFramePtsStats(
+            decoder_telemetry->pts,
+            static_cast<qint64>(chiaki_time_now_monotonic_us()),
+            frame.pts, frame.duration);
         if (frame.recovered)
             pending_recovered_frame.storeRelaxed(1);
 

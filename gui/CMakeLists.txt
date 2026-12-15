@@ -438,6 +438,16 @@ if(CHIAKI_ENABLE_TESTS)
 endif()
 
 
+# GameHub per-session decoder telemetry tests.
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-decoder-telemetry-test
+        tests/decoder_telemetry_test.cpp
+    )
+    target_compile_features(
+        gamehub-decoder-telemetry-test PRIVATE cxx_std_17
+    )
+endif()
+
 # GameHub mandatory session log sanitization tests.
 if(CHIAKI_ENABLE_TESTS)
     add_executable(gamehub-session-log-test

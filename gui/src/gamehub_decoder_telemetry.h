@@ -4,6 +4,8 @@
 #define GAMEHUB_DECODER_TELEMETRY_H
 
 #include <cstdint>
+#include <atomic>
+#include <memory>
 #include <cmath>
 #include <limits>
 
@@ -262,10 +264,202 @@ struct DecoderFramePtsStats
     }
 };
 
+enum class FramePreparationOutcome
+{
+    SoftwareReady,
+    DirectReady,
+    TransferReady,
+    MissingFrame,
+    InvalidFormat,
+    SoftwareMissingPlanes,
+    DirectMissingPlanes,
+    TransferMissingPlanes,
+    TransferAllocationFailure,
+    TransferFailure
+};
+
+// Cumulative per-session statistics.
+// Accessed by the frame worker thread only.
+struct FramePreparationStats
+{
+    std::uint64_t software_ready = 0;
+    std::uint64_t direct_ready = 0;
+    std::uint64_t transfer_ready = 0;
+    std::uint64_t missing_frame = 0;
+    std::uint64_t invalid_format = 0;
+    std::uint64_t software_missing_planes = 0;
+    std::uint64_t direct_missing_planes = 0;
+    std::uint64_t transfer_missing_planes = 0;
+    std::uint64_t transfer_allocation_failures = 0;
+    std::uint64_t transfer_failures = 0;
+
+    bool record(FramePreparationOutcome outcome)
+    {
+        switch (outcome)
+        {
+            case FramePreparationOutcome::SoftwareReady:
+                return incrementAndReturn(software_ready, true);
+            case FramePreparationOutcome::DirectReady:
+                return incrementAndReturn(direct_ready, true);
+            case FramePreparationOutcome::TransferReady:
+                return incrementAndReturn(transfer_ready, true);
+            case FramePreparationOutcome::MissingFrame:
+                return incrementAndReturn(missing_frame, false);
+            case FramePreparationOutcome::InvalidFormat:
+                return incrementAndReturn(invalid_format, false);
+            case FramePreparationOutcome::SoftwareMissingPlanes:
+                return incrementAndReturn(software_missing_planes, false);
+            case FramePreparationOutcome::DirectMissingPlanes:
+                return incrementAndReturn(direct_missing_planes, false);
+            case FramePreparationOutcome::TransferMissingPlanes:
+                return incrementAndReturn(transfer_missing_planes, false);
+            case FramePreparationOutcome::TransferAllocationFailure:
+                return incrementAndReturn(transfer_allocation_failures, false);
+            case FramePreparationOutcome::TransferFailure:
+                return incrementAndReturn(transfer_failures, false);
+        }
+
+        return false;
+    }
+
+private:
+    static bool incrementAndReturn(
+        std::uint64_t &counter, bool ready)
+    {
+        if (counter < std::numeric_limits<std::uint64_t>::max())
+            counter++;
+
+        return ready;
+    }
+};
+
+// Thread-safe cumulative counter.
+// Relaxed ordering is sufficient for independent telemetry.
+class SaturatingTelemetryCounter
+{
+public:
+    void add(std::uint64_t amount = 1) noexcept
+    {
+        if (amount == 0)
+            return;
+
+        constexpr auto limit =
+            std::numeric_limits<std::uint64_t>::max();
+
+        auto current = value_.load(std::memory_order_relaxed);
+
+        while (current < limit)
+        {
+            const auto next =
+                amount > limit - current
+                    ? limit
+                    : current + amount;
+
+            if (value_.compare_exchange_weak(
+                    current,
+                    next,
+                    std::memory_order_relaxed,
+                    std::memory_order_relaxed))
+                return;
+        }
+    }
+
+    std::uint64_t load() const noexcept
+    {
+        return value_.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<std::uint64_t> value_{0};
+};
+
+// Shared by the frame worker and GUI threads.
+// Counters describe events, not necessarily unique lost frames.
+struct FrameHandoffStats
+{
+    SaturatingTelemetryCounter missing_decoder_callbacks;
+    SaturatingTelemetryCounter empty_pulls;
+    SaturatingTelemetryCounter empty_pull_legacy_lost_frames;
+    SaturatingTelemetryCounter empty_pull_negative_loss_reports;
+
+    SaturatingTelemetryCounter dispatch_attempts;
+    SaturatingTelemetryCounter dispatch_accepted;
+    SaturatingTelemetryCounter dispatch_rejected;
+    SaturatingTelemetryCounter present_calls;
+
+    // Lifecycle events, separate from technical frame losses.
+    SaturatingTelemetryCounter stale_frame_callbacks;
+    SaturatingTelemetryCounter stale_dispatch_frames;
+    SaturatingTelemetryCounter reveal_refused_frames;
+    SaturatingTelemetryCounter dispatch_discarded_before_execution;
+
+    void recordEmptyPull(std::int32_t legacy_lost) noexcept
+    {
+        empty_pulls.add();
+
+        if (legacy_lost > 0)
+            empty_pull_legacy_lost_frames.add(
+                static_cast<std::uint64_t>(legacy_lost));
+        else if (legacy_lost < 0)
+            empty_pull_negative_loss_reports.add();
+    }
+
+    void recordDispatchResult(bool accepted) noexcept
+    {
+        if (accepted)
+            dispatch_accepted.add();
+        else
+            dispatch_rejected.add();
+    }
+};
+
 struct DecoderTelemetry
 {
     DecoderDeliveryStats delivery;
     DecoderFramePtsStats pts;
+    FramePreparationStats preparation;
+    FrameHandoffStats handoff;
+};
+
+// One lifecycle per dispatched frame.
+// The producer retains ownership until the invocation result is recorded.
+class FrameDispatchLifecycle
+{
+public:
+    explicit FrameDispatchLifecycle(
+        const std::shared_ptr<DecoderTelemetry> &telemetry)
+        : telemetry_(telemetry)
+    {
+    }
+
+    ~FrameDispatchLifecycle()
+    {
+        if (accepted_.load(std::memory_order_relaxed) &&
+            !started_.load(std::memory_order_relaxed))
+        {
+            telemetry_->handoff
+                .dispatch_discarded_before_execution.add();
+        }
+    }
+
+    void recordDispatchResult(bool accepted) noexcept
+    {
+        accepted_.store(
+            accepted, std::memory_order_relaxed);
+
+        telemetry_->handoff.recordDispatchResult(accepted);
+    }
+
+    void beginCallback() noexcept
+    {
+        started_.store(
+            true, std::memory_order_relaxed);
+    }
+
+private:
+    std::shared_ptr<DecoderTelemetry> telemetry_;
+    std::atomic<bool> accepted_{false};
+    std::atomic<bool> started_{false};
 };
 
 }

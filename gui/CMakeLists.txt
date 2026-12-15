@@ -440,11 +440,37 @@ endif()
 
 # GameHub per-session decoder telemetry tests.
 if(CHIAKI_ENABLE_TESTS)
+    find_package(Threads REQUIRED)
+
     add_executable(gamehub-decoder-telemetry-test
         tests/decoder_telemetry_test.cpp
     )
     target_compile_features(
         gamehub-decoder-telemetry-test PRIVATE cxx_std_17
+    )
+    target_link_libraries(
+        gamehub-decoder-telemetry-test PRIVATE Threads::Threads
+    )
+endif()
+
+# GameHub Qt frame dispatch and FFmpeg ownership tests.
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-frame-dispatch-integration-test
+        tests/frame_dispatch_integration_test.cpp
+        src/gamehub_owned_frame.h
+    )
+
+    target_compile_features(
+        gamehub-frame-dispatch-integration-test
+        PRIVATE cxx_std_17
+    )
+
+    target_link_libraries(gamehub-frame-dispatch-integration-test
+        PRIVATE
+        Qt::Core
+        chiaki-lib
+        FFMPEG::avcodec
+        FFMPEG::avutil
     )
 endif()
 

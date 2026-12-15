@@ -6,6 +6,7 @@
 
 #include "qmlbackend.h"
 #include "gamehub_decoder_telemetry.h"
+#include "gamehub_owned_frame.h"
 #include <qtlogadapter.h>
 #include "qmlsettings.h"
 #include "qmlmainwindow.h"
@@ -380,20 +381,26 @@ QmlBackend::QmlBackend(Settings *settings, QmlMainWindow *window, bool managed)
         refreshPsnToken();
 }
 
-bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer)
+GameHub::FramePreparationOutcome QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer)
 {
+    using Outcome = GameHub::FramePreparationOutcome;
+
     if (!frame.frame)
-        return false;
+        return Outcome::MissingFrame;
 
     if (frame.frame->format == AV_PIX_FMT_NONE)
-        return false;
+        return Outcome::InvalidFormat;
 
     if (!frame.frame->hw_frames_ctx)
-        return frame_has_planes(frame.frame);
+        return frame_has_planes(frame.frame)
+            ? Outcome::SoftwareReady
+            : Outcome::SoftwareMissingPlanes;
 
     const bool direct_render = !disable_zero_copy && frame_can_use_direct_render(frame.frame, use_opengl_renderer);
     if (direct_render)
-        return frame_has_planes(frame.frame);
+        return frame_has_planes(frame.frame)
+            ? Outcome::DirectReady
+            : Outcome::DirectMissingPlanes;
 
     const int format = frame.frame->format;
     {
@@ -408,7 +415,7 @@ bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_
 
     AVFrame *sw_frame = av_frame_alloc();
     if (!sw_frame)
-        return false;
+        return Outcome::TransferAllocationFailure;
 
     if (av_hwframe_transfer_data(sw_frame, frame.frame, 0) < 0) {
         bool should_log_failure = false;
@@ -425,13 +432,15 @@ bool QmlBackend::prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_
                                  << (format_name ? format_name : "unknown");
         }
         av_frame_free(&sw_frame);
-        return false;
+        return Outcome::TransferFailure;
     }
 
     av_frame_copy_props(sw_frame, frame.frame);
     av_frame_free(&frame.frame);
     frame.frame = sw_frame;
-    return frame_has_planes(frame.frame);
+    return frame_has_planes(frame.frame)
+        ? Outcome::TransferReady
+        : Outcome::TransferMissingPlanes;
 }
 
 QmlBackend::~QmlBackend()
@@ -1290,17 +1299,22 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     const quint64 frame_generation = managed_frame_generation.loadAcquire();
     auto decoder_telemetry = std::make_shared<GameHub::DecoderTelemetry>();
     connect(session, &StreamSession::FfmpegFrameAvailable, frame_thread->parent(), [this, use_opengl_renderer, frame_generation, decoder_telemetry]() {
-        if (managed_stream && managed_frame_generation.loadAcquire() != frame_generation)
+        if (managed_stream && managed_frame_generation.loadAcquire() != frame_generation) {
+            decoder_telemetry->handoff.stale_frame_callbacks.add();
             return;
+        }
         ChiakiFfmpegDecoder *decoder = session->GetFfmpegDecoder();
         if (!decoder) {
+            decoder_telemetry->handoff.missing_decoder_callbacks.add();
             qCCritical(chiakiGui) << "Session has no FFmpeg decoder";
             return;
         }
         int32_t frames_lost;
         ChiakiFfmpegFrame frame = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
-        if (!frame.frame)
+        if (!frame.frame) {
+            decoder_telemetry->handoff.recordEmptyPull(frames_lost);
             return;
+        }
         const auto telemetry_now_us =
             GameHub::normalizeTelemetryClockUs(
                 chiaki_time_now_monotonic_us());
@@ -1317,7 +1331,9 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
             pending_recovered_frame.storeRelaxed(1);
 
         const qint64 prepare_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
-        if (!prepareFrameForPresentation(frame, use_opengl_renderer))
+        const auto preparation_outcome =
+            prepareFrameForPresentation(frame, use_opengl_renderer);
+        if (!decoder_telemetry->preparation.record(preparation_outcome))
         {
             av_frame_free(&frame.frame);
             return;
@@ -1335,33 +1351,48 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
 
         const qint64 delivery_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         QmlMainWindow *target_window = window;
+
+        // Own the AVFrame even when a queued invocation is discarded.
+        auto owned = std::make_shared<GameHub::OwnedFrame>(
+            frame, decoder_telemetry);
+
         if (managed_stream) {
-            // Own the AVFrame even when a queued invocation is discarded.
-            struct OwnedFrame {
-                ChiakiFfmpegFrame value;
-                explicit OwnedFrame(const ChiakiFfmpegFrame &source) : value(source) {}
-                ~OwnedFrame() { av_frame_free(&value.frame); }
-            };
-            auto owned = std::make_shared<OwnedFrame>(frame);
-            QMetaObject::invokeMethod(managed_frame_context,
-                [this, target_window, owned, frame_generation, frames_lost, delivery_us]() {
-                    if (managed_frame_generation.loadAcquire() != frame_generation)
+            decoder_telemetry->handoff.dispatch_attempts.add();
+            const bool accepted = QMetaObject::invokeMethod(managed_frame_context,
+                [this, target_window, owned, frame_generation, frames_lost, delivery_us, decoder_telemetry]() {
+                    owned->lifecycle.beginCallback();
+
+                    if (managed_frame_generation.loadAcquire() != frame_generation) {
+                        decoder_telemetry->handoff.stale_dispatch_frames.add();
                         return;
+                    }
                     // On the GUI thread: the controller owns the reveal decision,
                     // including cancellation and stale-session protection.
                     if (!target_window->isVisible())
                         emit managedFramePrepared();
-                    if (!target_window->isVisible())
+                    if (!target_window->isVisible()) {
+                        decoder_telemetry->handoff.reveal_refused_frames.add();
                         return; // OwnedFrame releases the frame if reveal was refused.
-                    auto delivery = owned->value;
-                    owned->value.frame = nullptr;
+                    }
+                    auto delivery = owned->take();
+                    decoder_telemetry->handoff.present_calls.add();
                     target_window->presentFrame(delivery, frames_lost, delivery_us);
                 }, Qt::QueuedConnection);
+            owned->lifecycle.recordDispatchResult(accepted);
             return;
         }
-        QMetaObject::invokeMethod(target_window, [target_window, frame, frames_lost, delivery_us]() mutable {
-            target_window->presentFrame(frame, frames_lost, delivery_us);
-        });
+        decoder_telemetry->handoff.dispatch_attempts.add();
+        const bool accepted = QMetaObject::invokeMethod(
+            target_window,
+            [target_window, owned, frames_lost, delivery_us, decoder_telemetry]() {
+                owned->lifecycle.beginCallback();
+
+                auto delivery = owned->take();
+
+                decoder_telemetry->handoff.present_calls.add();
+                target_window->presentFrame(delivery, frames_lost, delivery_us);
+            });
+        owned->lifecycle.recordDispatchResult(accepted);
     });
 
     StreamSession *session_for_connections = session;

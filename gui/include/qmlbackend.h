@@ -76,6 +76,11 @@ private:
     QString chrome_version;
 };
 #endif
+namespace GameHub
+{
+enum class FramePreparationOutcome;
+}
+
 class QmlBackend : public QObject
 {
     Q_OBJECT
@@ -177,7 +182,7 @@ public:
     void setIsAppActive();
 
     void profileChanged();
-    bool prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer);
+    GameHub::FramePreparationOutcome prepareFrameForPresentation(ChiakiFfmpegFrame &frame, bool use_opengl_renderer);
     void prepareStartupPresentation(bool present_warmup);
     void applyStartupWindowSizing();
 

@@ -367,6 +367,19 @@ if(CHIAKI_ENABLE_TESTS)
     if(TARGET gamehub-decoder-telemetry-test)
         add_test(NAME gamehub-decoder-telemetry
                  COMMAND gamehub-decoder-telemetry-test)
+
+        set_tests_properties(gamehub-decoder-telemetry
+            PROPERTIES TIMEOUT 30
+        )
+    endif()
+
+    if(TARGET gamehub-frame-dispatch-integration-test)
+        add_test(NAME gamehub-frame-dispatch-integration
+                 COMMAND gamehub-frame-dispatch-integration-test)
+
+        set_tests_properties(gamehub-frame-dispatch-integration
+            PROPERTIES TIMEOUT 20
+        )
     endif()
 
     if(TARGET gamehub-session-log-test)

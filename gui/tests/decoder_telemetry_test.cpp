@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <thread>
+#include <vector>
 
 #define CHECK(condition)                                      \
     do {                                                      \
@@ -978,6 +980,900 @@ static bool test_publication_window_reset()
     return true;
 }
 
+using PreparationOutcome = GameHub::FramePreparationOutcome;
+using PreparationStats = GameHub::FramePreparationStats;
+
+struct PreparationCase
+{
+    PreparationOutcome outcome;
+    std::uint64_t PreparationStats::*counter;
+    bool ready;
+};
+
+static constexpr PreparationCase preparation_cases[] = {
+    {
+        PreparationOutcome::SoftwareReady,
+        &PreparationStats::software_ready,
+        true
+    },
+    {
+        PreparationOutcome::DirectReady,
+        &PreparationStats::direct_ready,
+        true
+    },
+    {
+        PreparationOutcome::TransferReady,
+        &PreparationStats::transfer_ready,
+        true
+    },
+    {
+        PreparationOutcome::MissingFrame,
+        &PreparationStats::missing_frame,
+        false
+    },
+    {
+        PreparationOutcome::InvalidFormat,
+        &PreparationStats::invalid_format,
+        false
+    },
+    {
+        PreparationOutcome::SoftwareMissingPlanes,
+        &PreparationStats::software_missing_planes,
+        false
+    },
+    {
+        PreparationOutcome::DirectMissingPlanes,
+        &PreparationStats::direct_missing_planes,
+        false
+    },
+    {
+        PreparationOutcome::TransferMissingPlanes,
+        &PreparationStats::transfer_missing_planes,
+        false
+    },
+    {
+        PreparationOutcome::TransferAllocationFailure,
+        &PreparationStats::transfer_allocation_failures,
+        false
+    },
+    {
+        PreparationOutcome::TransferFailure,
+        &PreparationStats::transfer_failures,
+        false
+    }
+};
+
+static bool test_preparation_initial_state()
+{
+    GameHub::DecoderTelemetry telemetry;
+
+    for (const auto &entry : preparation_cases)
+    {
+        CHECK((telemetry.preparation.*entry.counter) == 0);
+    }
+
+    return true;
+}
+
+static bool check_preparation_outcomes(bool ready)
+{
+    for (const auto &selected : preparation_cases)
+    {
+        if (selected.ready != ready)
+            continue;
+
+        GameHub::DecoderTelemetry telemetry;
+
+        // Record the same outcome three times.
+        // Only its associated counter may change.
+        for (std::uint64_t expected = 1;
+             expected <= 3;
+             expected++)
+        {
+            CHECK(
+                telemetry.preparation.record(
+                    selected.outcome) == selected.ready);
+
+            for (const auto &entry : preparation_cases)
+            {
+                const auto expected_count =
+                    entry.outcome == selected.outcome
+                        ? expected
+                        : 0;
+
+                CHECK(
+                    (telemetry.preparation.*entry.counter) ==
+                    expected_count);
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool test_preparation_success_outcomes()
+{
+    return check_preparation_outcomes(true);
+}
+
+static bool test_preparation_failure_outcomes()
+{
+    return check_preparation_outcomes(false);
+}
+
+using HandoffStats = GameHub::FrameHandoffStats;
+using AtomicCounter = GameHub::SaturatingTelemetryCounter;
+using HandoffCounter = AtomicCounter HandoffStats::*;
+
+static constexpr HandoffCounter handoff_counters[] = {
+    &HandoffStats::missing_decoder_callbacks,
+    &HandoffStats::empty_pulls,
+    &HandoffStats::empty_pull_legacy_lost_frames,
+    &HandoffStats::empty_pull_negative_loss_reports,
+    &HandoffStats::dispatch_attempts,
+    &HandoffStats::dispatch_accepted,
+    &HandoffStats::dispatch_rejected,
+    &HandoffStats::present_calls,
+    &HandoffStats::stale_frame_callbacks,
+    &HandoffStats::stale_dispatch_frames,
+    &HandoffStats::reveal_refused_frames,
+    &HandoffStats::dispatch_discarded_before_execution
+};
+
+static bool test_handoff_initial_state()
+{
+    GameHub::DecoderTelemetry telemetry;
+
+    for (const auto counter : handoff_counters)
+    {
+        CHECK((telemetry.handoff.*counter).load() == 0);
+    }
+
+    return true;
+}
+
+static bool test_handoff_missing_decoder()
+{
+    GameHub::DecoderTelemetry telemetry;
+    auto &stats = telemetry.handoff;
+
+    stats.missing_decoder_callbacks.add();
+    stats.missing_decoder_callbacks.add();
+    stats.missing_decoder_callbacks.add();
+
+    for (const auto counter : handoff_counters)
+    {
+        const auto expected =
+            counter == &HandoffStats::missing_decoder_callbacks
+                ? 3u
+                : 0u;
+
+        CHECK((stats.*counter).load() == expected);
+    }
+
+    return true;
+}
+
+static bool test_handoff_empty_pull_reports()
+{
+    GameHub::DecoderTelemetry telemetry;
+    auto &stats = telemetry.handoff;
+
+    constexpr auto max_report =
+        std::numeric_limits<std::int32_t>::max();
+
+    constexpr auto min_report =
+        std::numeric_limits<std::int32_t>::min();
+
+    const struct
+    {
+        std::int32_t reported;
+        std::uint64_t total;
+        std::uint64_t negative;
+    } cases[] = {
+        {0, 0, 0},
+        {5, 5, 0},
+        {-2, 5, 1},
+        {3, 8, 1},
+        {min_report, 8, 2},
+        {max_report,
+         8u + static_cast<std::uint64_t>(max_report), 2},
+        {max_report,
+         8u + 2u * static_cast<std::uint64_t>(max_report), 2},
+        {0,
+         8u + 2u * static_cast<std::uint64_t>(max_report), 2}
+    };
+
+    std::uint64_t pulls = 0;
+
+    for (const auto &entry : cases)
+    {
+        stats.recordEmptyPull(entry.reported);
+        pulls++;
+
+        CHECK(stats.empty_pulls.load() == pulls);
+
+        CHECK(
+            stats.empty_pull_legacy_lost_frames.load() ==
+            entry.total);
+
+        CHECK(
+            stats.empty_pull_negative_loss_reports.load() ==
+            entry.negative);
+
+        // Empty pulls must not affect unrelated counters.
+        for (const auto counter : handoff_counters)
+        {
+            if (counter == &HandoffStats::empty_pulls ||
+                counter ==
+                    &HandoffStats::empty_pull_legacy_lost_frames ||
+                counter ==
+                    &HandoffStats::empty_pull_negative_loss_reports)
+                continue;
+
+            CHECK((stats.*counter).load() == 0);
+        }
+    }
+
+    return true;
+}
+
+static bool test_handoff_dispatch_results()
+{
+    GameHub::DecoderTelemetry telemetry;
+    auto &stats = telemetry.handoff;
+
+    // First invocation accepted, but not yet executed.
+    stats.dispatch_attempts.add();
+    stats.recordDispatchResult(true);
+
+    CHECK(stats.dispatch_attempts.load() == 1);
+    CHECK(stats.dispatch_accepted.load() == 1);
+    CHECK(stats.dispatch_rejected.load() == 0);
+    CHECK(stats.present_calls.load() == 0);
+
+    // Second invocation rejected.
+    stats.dispatch_attempts.add();
+    stats.recordDispatchResult(false);
+
+    CHECK(stats.dispatch_attempts.load() == 2);
+    CHECK(stats.dispatch_accepted.load() == 1);
+    CHECK(stats.dispatch_rejected.load() == 1);
+    CHECK(stats.present_calls.load() == 0);
+
+    // Third invocation accepted and executed before
+    // the producer records the invocation result.
+    stats.dispatch_attempts.add();
+    stats.present_calls.add();
+    stats.recordDispatchResult(true);
+
+    CHECK(stats.dispatch_attempts.load() == 3);
+    CHECK(stats.dispatch_accepted.load() == 2);
+    CHECK(stats.dispatch_rejected.load() == 1);
+    CHECK(stats.present_calls.load() == 1);
+
+    // The first accepted invocation is finally executed.
+    stats.present_calls.add();
+
+    CHECK(stats.present_calls.load() == 2);
+
+    CHECK(
+        stats.dispatch_attempts.load() ==
+        stats.dispatch_accepted.load() +
+        stats.dispatch_rejected.load());
+
+    for (const auto counter : handoff_counters)
+    {
+        if (counter == &HandoffStats::dispatch_attempts ||
+            counter == &HandoffStats::dispatch_accepted ||
+            counter == &HandoffStats::dispatch_rejected ||
+            counter == &HandoffStats::present_calls)
+            continue;
+
+        CHECK((stats.*counter).load() == 0);
+    }
+
+    return true;
+}
+
+using DispatchLifecycle = GameHub::FrameDispatchLifecycle;
+
+static bool test_lifecycle_execution_after_acceptance()
+{
+    auto telemetry =
+        std::make_shared<GameHub::DecoderTelemetry>();
+
+    auto &stats = telemetry->handoff;
+
+    {
+        DispatchLifecycle lifecycle(telemetry);
+
+        stats.dispatch_attempts.add();
+        lifecycle.recordDispatchResult(true);
+
+        CHECK(stats.dispatch_accepted.load() == 1);
+        CHECK(stats.present_calls.load() == 0);
+
+        lifecycle.beginCallback();
+        stats.present_calls.add();
+    }
+
+    CHECK(stats.dispatch_attempts.load() == 1);
+    CHECK(stats.dispatch_accepted.load() == 1);
+    CHECK(stats.dispatch_rejected.load() == 0);
+    CHECK(stats.present_calls.load() == 1);
+    CHECK(stats.dispatch_discarded_before_execution.load() == 0);
+
+    return true;
+}
+
+static bool test_lifecycle_execution_before_acceptance()
+{
+    auto telemetry =
+        std::make_shared<GameHub::DecoderTelemetry>();
+
+    auto &stats = telemetry->handoff;
+
+    {
+        DispatchLifecycle lifecycle(telemetry);
+
+        stats.dispatch_attempts.add();
+
+        // The callback executes before the producer
+        // records the invocation result.
+        lifecycle.beginCallback();
+        stats.present_calls.add();
+
+        CHECK(stats.dispatch_accepted.load() == 0);
+        CHECK(stats.present_calls.load() == 1);
+
+        lifecycle.recordDispatchResult(true);
+    }
+
+    CHECK(stats.dispatch_attempts.load() == 1);
+    CHECK(stats.dispatch_accepted.load() == 1);
+    CHECK(stats.present_calls.load() == 1);
+    CHECK(stats.dispatch_discarded_before_execution.load() == 0);
+
+    return true;
+}
+
+static bool test_lifecycle_rejected_or_unsubmitted()
+{
+    auto telemetry =
+        std::make_shared<GameHub::DecoderTelemetry>();
+
+    auto &stats = telemetry->handoff;
+
+    {
+        DispatchLifecycle lifecycle(telemetry);
+
+        stats.dispatch_attempts.add();
+        lifecycle.recordDispatchResult(false);
+    }
+
+    CHECK(stats.dispatch_attempts.load() == 1);
+    CHECK(stats.dispatch_accepted.load() == 0);
+    CHECK(stats.dispatch_rejected.load() == 1);
+    CHECK(stats.dispatch_discarded_before_execution.load() == 0);
+
+    {
+        // Constructed but never submitted.
+        DispatchLifecycle lifecycle(telemetry);
+    }
+
+    CHECK(stats.dispatch_attempts.load() == 1);
+    CHECK(stats.dispatch_rejected.load() == 1);
+    CHECK(stats.present_calls.load() == 0);
+    CHECK(stats.dispatch_discarded_before_execution.load() == 0);
+
+    return true;
+}
+
+static bool test_lifecycle_discarded_invocations()
+{
+    auto telemetry =
+        std::make_shared<GameHub::DecoderTelemetry>();
+
+    auto &stats = telemetry->handoff;
+
+    // Simulate the references owned by the producer
+    // and the queued Qt invocation.
+    for (bool queue_released_first : {false, true})
+    {
+        const auto previous =
+            stats.dispatch_discarded_before_execution.load();
+
+        auto producer =
+            std::make_shared<DispatchLifecycle>(telemetry);
+
+        auto queued = producer;
+
+        stats.dispatch_attempts.add();
+
+        if (queue_released_first)
+        {
+            // The queued invocation is destroyed before
+            // the producer records the acceptance.
+            queued.reset();
+
+            CHECK(
+                stats.dispatch_discarded_before_execution.load()
+                == previous);
+
+            producer->recordDispatchResult(true);
+
+            CHECK(
+                stats.dispatch_discarded_before_execution.load()
+                == previous);
+
+            producer.reset();
+        }
+        else
+        {
+            producer->recordDispatchResult(true);
+            producer.reset();
+
+            CHECK(
+                stats.dispatch_discarded_before_execution.load()
+                == previous);
+
+            queued.reset();
+        }
+
+        CHECK(
+            stats.dispatch_discarded_before_execution.load()
+            == previous + 1);
+    }
+
+    CHECK(stats.dispatch_attempts.load() == 2);
+    CHECK(stats.dispatch_accepted.load() == 2);
+    CHECK(stats.dispatch_rejected.load() == 0);
+    CHECK(stats.present_calls.load() == 0);
+    CHECK(stats.dispatch_discarded_before_execution.load() == 2);
+
+    return true;
+}
+
+static bool test_lifecycle_explicit_abandonment()
+{
+    auto telemetry =
+        std::make_shared<GameHub::DecoderTelemetry>();
+
+    auto &stats = telemetry->handoff;
+
+    // A stale notification does not represent
+    // an already dispatched frame.
+    stats.stale_frame_callbacks.add();
+
+    {
+        DispatchLifecycle lifecycle(telemetry);
+
+        stats.dispatch_attempts.add();
+        lifecycle.recordDispatchResult(true);
+
+        lifecycle.beginCallback();
+        stats.stale_dispatch_frames.add();
+    }
+
+    {
+        DispatchLifecycle lifecycle(telemetry);
+
+        stats.dispatch_attempts.add();
+        lifecycle.recordDispatchResult(true);
+
+        lifecycle.beginCallback();
+        stats.reveal_refused_frames.add();
+    }
+
+    CHECK(stats.stale_frame_callbacks.load() == 1);
+    CHECK(stats.stale_dispatch_frames.load() == 1);
+    CHECK(stats.reveal_refused_frames.load() == 1);
+
+    CHECK(stats.dispatch_attempts.load() == 2);
+    CHECK(stats.dispatch_accepted.load() == 2);
+    CHECK(stats.dispatch_rejected.load() == 0);
+    CHECK(stats.present_calls.load() == 0);
+
+    // Both callbacks executed, so neither may be
+    // classified as discarded before execution.
+    CHECK(stats.dispatch_discarded_before_execution.load() == 0);
+
+    return true;
+}
+
+static bool test_lifecycle_telemetry_ownership()
+{
+    auto telemetry =
+        std::make_shared<GameHub::DecoderTelemetry>();
+
+    std::weak_ptr<GameHub::DecoderTelemetry> weak = telemetry;
+
+    auto lifecycle =
+        std::make_shared<DispatchLifecycle>(telemetry);
+
+    telemetry->handoff.dispatch_attempts.add();
+    lifecycle->recordDispatchResult(true);
+
+    // Release the original session reference.
+    telemetry.reset();
+
+    CHECK(!weak.expired());
+
+    auto retained = weak.lock();
+
+    CHECK(retained != nullptr);
+    CHECK(retained->handoff.dispatch_accepted.load() == 1);
+
+    lifecycle.reset();
+
+    CHECK(
+        retained->handoff
+            .dispatch_discarded_before_execution.load() == 1);
+
+    retained.reset();
+
+    // No lifecycle reference or ownership cycle remains.
+    CHECK(weak.expired());
+
+    return true;
+}
+
+static bool test_preparation_saturation()
+{
+    constexpr auto limit =
+        std::numeric_limits<std::uint64_t>::max();
+
+    for (const auto &selected : preparation_cases)
+    {
+        GameHub::DecoderTelemetry telemetry;
+
+        auto &counter =
+            telemetry.preparation.*selected.counter;
+
+        counter = limit - 1;
+
+        for (unsigned iteration = 0;
+             iteration < 3;
+             iteration++)
+        {
+            CHECK(
+                telemetry.preparation.record(
+                    selected.outcome) == selected.ready);
+
+            CHECK(counter == limit);
+
+            for (const auto &entry : preparation_cases)
+            {
+                const auto expected =
+                    entry.outcome == selected.outcome
+                        ? limit
+                        : 0;
+
+                CHECK(
+                    (telemetry.preparation.*entry.counter)
+                    == expected);
+            }
+        }
+    }
+
+    return true;
+}
+
+static bool test_handoff_saturation()
+{
+    constexpr auto limit =
+        std::numeric_limits<std::uint64_t>::max();
+
+    for (const auto selected : handoff_counters)
+    {
+        GameHub::DecoderTelemetry telemetry;
+
+        auto &counter = telemetry.handoff.*selected;
+
+        counter.add(0);
+        CHECK(counter.load() == 0);
+
+        counter.add(limit - 2);
+        CHECK(counter.load() == limit - 2);
+
+        counter.add();
+        CHECK(counter.load() == limit - 1);
+
+        // Deliberately exceed the remaining capacity.
+        counter.add(10);
+        CHECK(counter.load() == limit);
+
+        counter.add();
+        counter.add(limit);
+        counter.add(0);
+
+        CHECK(counter.load() == limit);
+
+        for (const auto entry : handoff_counters)
+        {
+            const auto expected =
+                entry == selected ? limit : 0;
+
+            CHECK(
+                (telemetry.handoff.*entry).load()
+                == expected);
+        }
+    }
+
+    return true;
+}
+
+static bool test_pipeline_session_isolation()
+{
+    GameHub::DecoderTelemetry first;
+
+    for (const auto &entry : preparation_cases)
+    {
+        CHECK(
+            first.preparation.record(entry.outcome)
+            == entry.ready);
+    }
+
+    for (const auto counter : handoff_counters)
+    {
+        (first.handoff.*counter).add(5);
+    }
+
+    // Create a second session while the first still exists.
+    GameHub::DecoderTelemetry second;
+
+    for (const auto &entry : preparation_cases)
+    {
+        CHECK((second.preparation.*entry.counter) == 0);
+    }
+
+    for (const auto counter : handoff_counters)
+    {
+        CHECK((second.handoff.*counter).load() == 0);
+    }
+
+    for (const auto &entry : preparation_cases)
+    {
+        CHECK(
+            second.preparation.record(entry.outcome)
+            == entry.ready);
+
+        CHECK(
+            second.preparation.record(entry.outcome)
+            == entry.ready);
+    }
+
+    for (const auto counter : handoff_counters)
+    {
+        (second.handoff.*counter).add(3);
+    }
+
+    // Periodic statistical windows must not reset
+    // cumulative preparation or handoff counters.
+    first.delivery.resetWindow(1000000);
+    first.pts.resetWindow(1000000);
+
+    for (const auto &entry : preparation_cases)
+    {
+        CHECK((first.preparation.*entry.counter) == 1);
+        CHECK((second.preparation.*entry.counter) == 2);
+    }
+
+    for (const auto counter : handoff_counters)
+    {
+        CHECK((first.handoff.*counter).load() == 5);
+        CHECK((second.handoff.*counter).load() == 3);
+    }
+
+    return true;
+}
+
+static bool test_handoff_concurrent_updates()
+{
+    GameHub::DecoderTelemetry telemetry;
+
+    auto &stats = telemetry.handoff;
+
+    constexpr unsigned thread_count = 4;
+    constexpr unsigned iterations = 25000;
+
+    constexpr std::uint64_t expected =
+        static_cast<std::uint64_t>(thread_count) *
+        iterations;
+
+    std::atomic<bool> start{false};
+
+    std::vector<std::thread> workers;
+    workers.reserve(thread_count);
+
+    for (unsigned i = 0; i < thread_count; i++)
+    {
+        workers.emplace_back([&]()
+        {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+
+            for (unsigned j = 0; j < iterations; j++)
+            {
+                stats.recordEmptyPull(3);
+                stats.recordEmptyPull(-1);
+                stats.recordEmptyPull(0);
+
+                stats.dispatch_attempts.add();
+                stats.recordDispatchResult(true);
+                stats.present_calls.add();
+
+                stats.dispatch_attempts.add();
+                stats.recordDispatchResult(false);
+            }
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+
+    for (auto &worker : workers)
+        worker.join();
+
+    CHECK(stats.empty_pulls.load() == expected * 3);
+
+    CHECK(
+        stats.empty_pull_legacy_lost_frames.load()
+        == expected * 3);
+
+    CHECK(
+        stats.empty_pull_negative_loss_reports.load()
+        == expected);
+
+    CHECK(stats.dispatch_attempts.load() == expected * 2);
+    CHECK(stats.dispatch_accepted.load() == expected);
+    CHECK(stats.dispatch_rejected.load() == expected);
+    CHECK(stats.present_calls.load() == expected);
+
+    CHECK(stats.missing_decoder_callbacks.load() == 0);
+    CHECK(stats.stale_frame_callbacks.load() == 0);
+    CHECK(stats.stale_dispatch_frames.load() == 0);
+    CHECK(stats.reveal_refused_frames.load() == 0);
+
+    CHECK(
+        stats.dispatch_discarded_before_execution.load()
+        == 0);
+
+    return true;
+}
+
+static bool test_atomic_concurrent_saturation()
+{
+    AtomicCounter counter;
+
+    constexpr auto limit =
+        std::numeric_limits<std::uint64_t>::max();
+
+    counter.add(limit - 1000);
+
+    std::atomic<bool> start{false};
+
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+
+    for (unsigned i = 0; i < 4; i++)
+    {
+        workers.emplace_back([&]()
+        {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+
+            for (unsigned j = 0; j < 1000; j++)
+                counter.add(3);
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+
+    for (auto &worker : workers)
+        worker.join();
+
+    CHECK(counter.load() == limit);
+
+    counter.add(limit);
+
+    CHECK(counter.load() == limit);
+
+    return true;
+}
+
+static bool test_lifecycle_concurrent_ownership()
+{
+    auto telemetry =
+        std::make_shared<GameHub::DecoderTelemetry>();
+
+    auto &stats = telemetry->handoff;
+
+    constexpr unsigned count = 1000;
+
+    std::vector<std::shared_ptr<DispatchLifecycle>>
+        producer_refs;
+
+    std::vector<std::shared_ptr<DispatchLifecycle>>
+        consumer_refs;
+
+    producer_refs.reserve(count);
+    consumer_refs.reserve(count);
+
+    for (unsigned i = 0; i < count; i++)
+    {
+        auto lifecycle =
+            std::make_shared<DispatchLifecycle>(telemetry);
+
+        producer_refs.push_back(lifecycle);
+        consumer_refs.push_back(lifecycle);
+
+        stats.dispatch_attempts.add();
+    }
+
+    std::atomic<bool> start{false};
+
+    std::thread producer([&]()
+    {
+        while (!start.load(std::memory_order_acquire))
+            std::this_thread::yield();
+
+        for (auto &lifecycle : producer_refs)
+        {
+            lifecycle->recordDispatchResult(true);
+            lifecycle.reset();
+        }
+    });
+
+    std::thread consumer([&]()
+    {
+        while (!start.load(std::memory_order_acquire))
+            std::this_thread::yield();
+
+        for (unsigned i = 0; i < count; i++)
+        {
+            auto &lifecycle = consumer_refs[i];
+
+            // Half of the callbacks execute.
+            // The other half are discarded.
+            if (i % 2 == 0)
+            {
+                lifecycle->beginCallback();
+                stats.present_calls.add();
+            }
+
+            lifecycle.reset();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+
+    producer.join();
+    consumer.join();
+
+    CHECK(stats.dispatch_attempts.load() == count);
+    CHECK(stats.dispatch_accepted.load() == count);
+    CHECK(stats.dispatch_rejected.load() == 0);
+    CHECK(stats.present_calls.load() == count / 2);
+
+    CHECK(
+        stats.dispatch_discarded_before_execution.load()
+        == count / 2);
+
+    CHECK(stats.stale_dispatch_frames.load() == 0);
+    CHECK(stats.reveal_refused_frames.load() == 0);
+
+    for (const auto &reference : producer_refs)
+        CHECK(reference == nullptr);
+
+    for (const auto &reference : consumer_refs)
+        CHECK(reference == nullptr);
+
+    CHECK(telemetry.use_count() == 1);
+
+    return true;
+}
+
 static bool run_test(const char *name, bool (*test)())
 {
     const bool success = test();
@@ -1057,6 +1953,48 @@ int main()
                    test_zero_interval_publication);
     ok &= run_test("publication window reset",
                    test_publication_window_reset);
+
+    ok &= run_test("preparation initial state",
+                   test_preparation_initial_state);
+    ok &= run_test("preparation success outcomes",
+                   test_preparation_success_outcomes);
+    ok &= run_test("preparation failure outcomes",
+                   test_preparation_failure_outcomes);
+
+    ok &= run_test("handoff initial state",
+                   test_handoff_initial_state);
+    ok &= run_test("handoff missing decoder",
+                   test_handoff_missing_decoder);
+    ok &= run_test("handoff empty pull reports",
+                   test_handoff_empty_pull_reports);
+    ok &= run_test("handoff dispatch results",
+                   test_handoff_dispatch_results);
+
+    ok &= run_test("lifecycle execution after acceptance",
+                   test_lifecycle_execution_after_acceptance);
+    ok &= run_test("lifecycle execution before acceptance",
+                   test_lifecycle_execution_before_acceptance);
+    ok &= run_test("lifecycle rejected or unsubmitted",
+                   test_lifecycle_rejected_or_unsubmitted);
+    ok &= run_test("lifecycle discarded invocations",
+                   test_lifecycle_discarded_invocations);
+    ok &= run_test("lifecycle explicit abandonment",
+                   test_lifecycle_explicit_abandonment);
+    ok &= run_test("lifecycle telemetry ownership",
+                   test_lifecycle_telemetry_ownership);
+
+    ok &= run_test("preparation saturation",
+                   test_preparation_saturation);
+    ok &= run_test("handoff saturation",
+                   test_handoff_saturation);
+    ok &= run_test("pipeline session isolation",
+                   test_pipeline_session_isolation);
+    ok &= run_test("handoff concurrent updates",
+                   test_handoff_concurrent_updates);
+    ok &= run_test("atomic concurrent saturation",
+                   test_atomic_concurrent_saturation);
+    ok &= run_test("lifecycle concurrent ownership",
+                   test_lifecycle_concurrent_ownership);
 
     return ok ? 0 : 1;
 }

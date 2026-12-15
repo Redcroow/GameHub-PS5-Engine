@@ -1,6 +1,7 @@
 
 #include <chiaki/ffmpegdecoder.h>
 #include <chiaki/time.h>
+#include "gamehub_ffmpeg_timing_impl.h"
 #include <libavcodec/avcodec.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/hwcontext.h>
@@ -244,46 +245,12 @@ CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t bu
 	chiaki_mutex_lock(&decoder->mutex);
 	decoder->frames_lost += frames_lost;
 	decoder->frame_recovered = frame_recovered;
-	if(decoder->synthetic_last_sample_time_us)
-	{
-		double observed_duration_us = (double)(chiaki_time_now_monotonic_us() - decoder->synthetic_last_sample_time_us);
-		int64_t delivered_frames = (int64_t)frames_lost + 1;
-		double default_duration_us = chiaki_ffmpeg_decoder_default_frame_duration_us((unsigned int)decoder->synthetic_framerate.num);
-		if(delivered_frames > 1)
-			observed_duration_us /= (double)delivered_frames;
-		if(observed_duration_us < default_duration_us)
-			observed_duration_us = default_duration_us;
-		else if(observed_duration_us > 1000000.0 / 15.0)
-			observed_duration_us = 1000000.0 / 15.0;
-
-		double candidate_diff = decoder->synthetic_candidate_duration_us > 0.0
-			? fabs(observed_duration_us - decoder->synthetic_candidate_duration_us) / decoder->synthetic_candidate_duration_us
-			: 1.0;
-		double current_diff = decoder->synthetic_frame_duration_us > 0.0
-			? fabs(observed_duration_us - decoder->synthetic_frame_duration_us) / decoder->synthetic_frame_duration_us
-			: 1.0;
-		if(current_diff >= 0.20)
-		{
-			if(candidate_diff <= 0.10)
-				decoder->synthetic_candidate_count++;
-			else
-			{
-				decoder->synthetic_candidate_duration_us = observed_duration_us;
-				decoder->synthetic_candidate_count = 1;
-			}
-			if(decoder->synthetic_candidate_count >= 3)
-			{
-				decoder->synthetic_frame_duration_us = decoder->synthetic_candidate_duration_us;
-				decoder->synthetic_candidate_count = 0;
-			}
-		}
-		else
-		{
-			decoder->synthetic_candidate_duration_us = decoder->synthetic_frame_duration_us;
-			decoder->synthetic_candidate_count = 0;
-		}
-	}
-	decoder->synthetic_last_sample_time_us = chiaki_time_now_monotonic_us();
+	gamehub_ffmpeg_update_sample_timing(
+		decoder,
+		chiaki_time_now_monotonic_us(),
+		frames_lost,
+		chiaki_ffmpeg_decoder_default_frame_duration_us(
+			(unsigned int)decoder->synthetic_framerate.num));
 
 	int64_t synthetic_duration_pts = (int64_t)(decoder->synthetic_frame_duration_us + 0.5);
 	if(synthetic_duration_pts < 1)

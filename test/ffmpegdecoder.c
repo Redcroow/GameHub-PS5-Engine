@@ -3,6 +3,7 @@
 #include <munit.h>
 
 #include <chiaki/ffmpegdecoder.h>
+#include "../lib/src/gamehub_ffmpeg_timing_impl.h"
 
 #include <libavutil/frame.h>
 #include <libavutil/avutil.h>
@@ -161,7 +162,188 @@ static MunitResult test_duration_120fps(const MunitParameter params[], void *use
 	return MUNIT_OK;
 }
 
+
+static MunitResult test_sample_timing_normal(
+    const MunitParameter params[], void *user)
+{
+    const double duration = 1000000.0 / 60.0;
+
+    ChiakiFfmpegDecoder decoder = {0};
+    decoder.synthetic_frame_duration_us = duration;
+    decoder.synthetic_candidate_duration_us = duration;
+
+    gamehub_ffmpeg_update_sample_timing(
+        &decoder, 1000000, 0, duration);
+
+    munit_assert_uint64(
+        decoder.synthetic_last_sample_time_us, ==, 1000000);
+
+    gamehub_ffmpeg_update_sample_timing(
+        &decoder, 1016667, 0, duration);
+
+    munit_assert_double_equal(
+        decoder.synthetic_frame_duration_us, duration, 6);
+
+    munit_assert_uint8(
+        decoder.synthetic_candidate_count, ==, 0);
+
+    return MUNIT_OK;
+}
+
+static MunitResult test_sample_timing_invalid_clock(
+    const MunitParameter params[], void *user)
+{
+    const double duration = 1000000.0 / 60.0;
+
+    ChiakiFfmpegDecoder decoder = {0};
+    decoder.synthetic_frame_duration_us = duration;
+    decoder.synthetic_candidate_duration_us = 33333.0;
+    decoder.synthetic_candidate_count = 2;
+    decoder.synthetic_last_sample_time_us = 1000000;
+
+    gamehub_ffmpeg_update_sample_timing(
+        &decoder, 0, 0, duration);
+
+    munit_assert_uint64(
+        decoder.synthetic_last_sample_time_us, ==, 0);
+
+    munit_assert_uint8(
+        decoder.synthetic_candidate_count, ==, 0);
+
+    munit_assert_double_equal(
+        decoder.synthetic_candidate_duration_us, duration, 6);
+
+    munit_assert_double_equal(
+        decoder.synthetic_frame_duration_us, duration, 6);
+
+    // Re-establish the baseline without producing a false interval.
+    gamehub_ffmpeg_update_sample_timing(
+        &decoder, 2000000, 0, duration);
+
+    munit_assert_uint64(
+        decoder.synthetic_last_sample_time_us, ==, 2000000);
+
+    munit_assert_uint8(
+        decoder.synthetic_candidate_count, ==, 0);
+
+    return MUNIT_OK;
+}
+
+static MunitResult test_sample_timing_backwards(
+    const MunitParameter params[], void *user)
+{
+    const double duration = 1000000.0 / 60.0;
+
+    ChiakiFfmpegDecoder decoder = {0};
+    decoder.synthetic_frame_duration_us = duration;
+    decoder.synthetic_candidate_duration_us = 33333.0;
+    decoder.synthetic_candidate_count = 2;
+    decoder.synthetic_last_sample_time_us = 1000000;
+
+    gamehub_ffmpeg_update_sample_timing(
+        &decoder, 900000, 0, duration);
+
+    munit_assert_uint64(
+        decoder.synthetic_last_sample_time_us, ==, 900000);
+
+    munit_assert_uint8(
+        decoder.synthetic_candidate_count, ==, 0);
+
+    munit_assert_double_equal(
+        decoder.synthetic_frame_duration_us, duration, 6);
+
+    gamehub_ffmpeg_update_sample_timing(
+        &decoder, 916667, 0, duration);
+
+    munit_assert_double_equal(
+        decoder.synthetic_frame_duration_us, duration, 6);
+
+    return MUNIT_OK;
+}
+
+static MunitResult test_sample_timing_lost_frames(
+    const MunitParameter params[], void *user)
+{
+    const double duration = 1000000.0 / 60.0;
+
+    ChiakiFfmpegDecoder decoder = {0};
+    decoder.synthetic_frame_duration_us = duration;
+    decoder.synthetic_candidate_duration_us = duration;
+    decoder.synthetic_last_sample_time_us = 1000000;
+
+    // Three frame periods, including two lost frames.
+    gamehub_ffmpeg_update_sample_timing(
+        &decoder, 1050000, 2, duration);
+
+    munit_assert_double_equal(
+        decoder.synthetic_frame_duration_us, duration, 6);
+
+    munit_assert_uint8(
+        decoder.synthetic_candidate_count, ==, 0);
+
+    return MUNIT_OK;
+}
+
+static MunitResult test_sample_timing_adaptation(
+    const MunitParameter params[], void *user)
+{
+    const double duration = 1000000.0 / 60.0;
+
+    ChiakiFfmpegDecoder decoder = {0};
+    decoder.synthetic_frame_duration_us = duration;
+    decoder.synthetic_candidate_duration_us = duration;
+    decoder.synthetic_last_sample_time_us = 1000000;
+
+    for(int i = 1; i <= 3; ++i)
+    {
+        gamehub_ffmpeg_update_sample_timing(
+            &decoder, 1000000 + i * 33333, 0, duration);
+
+        if(i < 3)
+        {
+            munit_assert_double_equal(
+                decoder.synthetic_frame_duration_us, duration, 6);
+
+            munit_assert_uint8(
+                decoder.synthetic_candidate_count, ==, i);
+        }
+    }
+
+    munit_assert_double_equal(
+        decoder.synthetic_frame_duration_us, 33333.0, 6);
+
+    munit_assert_uint8(
+        decoder.synthetic_candidate_count, ==, 0);
+
+    return MUNIT_OK;
+}
+
 MunitTest tests_ffmpegdecoder[] = {
+	{
+		"/sample_timing_normal",
+		test_sample_timing_normal,
+		NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL
+	},
+	{
+		"/sample_timing_invalid_clock",
+		test_sample_timing_invalid_clock,
+		NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL
+	},
+	{
+		"/sample_timing_backwards",
+		test_sample_timing_backwards,
+		NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL
+	},
+	{
+		"/sample_timing_lost_frames",
+		test_sample_timing_lost_frames,
+		NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL
+	},
+	{
+		"/sample_timing_adaptation",
+		test_sample_timing_adaptation,
+		NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL
+	},
 	{
 		"/pts_from_best_effort",
 		test_pts_from_best_effort,

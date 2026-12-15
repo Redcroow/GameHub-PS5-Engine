@@ -126,11 +126,12 @@ static void logDecoderFramePtsStats(
     CHIAKI_NOISY_DEBUG().nospace()
         << "[decode] pts interval_us_min=" << stats.min_interval_us
         << " interval_us_max=" << stats.max_interval_us
-        << " interval_us_avg=" << (stats.sum_interval_us / stats.samples)
+        << " interval_us_avg=" << stats.averageIntervalUs()
         << " duration_us_min=" << stats.min_duration_us
         << " duration_us_max=" << stats.max_duration_us
-        << " duration_us_avg=" << (stats.sum_duration_us / stats.samples)
-        << " samples=" << stats.samples;
+        << " duration_us_avg=" << stats.averageDurationUs()
+        << " samples=" << stats.samples
+        << " duration_samples=" << stats.duration_samples;
 
     stats.resetWindow(now_us);
 }
@@ -1300,13 +1301,17 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         ChiakiFfmpegFrame frame = chiaki_ffmpeg_decoder_pull_frame(decoder, &frames_lost);
         if (!frame.frame)
             return;
+        const auto telemetry_now_us =
+            GameHub::normalizeTelemetryClockUs(
+                chiaki_time_now_monotonic_us());
+
         logDecoderDeliveryStats(
             decoder_telemetry->delivery,
-            static_cast<qint64>(chiaki_time_now_monotonic_us()),
+            telemetry_now_us,
             frames_lost, frame.recovered);
         logDecoderFramePtsStats(
             decoder_telemetry->pts,
-            static_cast<qint64>(chiaki_time_now_monotonic_us()),
+            telemetry_now_us,
             frame.pts, frame.duration);
         if (frame.recovered)
             pending_recovered_frame.storeRelaxed(1);

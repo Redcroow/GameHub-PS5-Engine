@@ -57,6 +57,8 @@ CHIAKI_EXPORT void chiaki_video_receiver_init(ChiakiVideoReceiver *video_receive
 	video_receiver->frames_lost = 0;
 	video_receiver->frames_lost_total = 0;
 	gamehub_video_sequence_reset(&video_receiver->sequence_tracker);
+	memset(&video_receiver->reconstruction_stats, 0,
+			sizeof(video_receiver->reconstruction_stats));
 	memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
 	chiaki_bitstream_init(&video_receiver->bitstream, video_receiver->log, video_receiver->session->connect_info.video_profile.codec);
 	chiaki_mutex_init(&video_receiver->waiting_for_idr_mutex, false);
@@ -134,6 +136,19 @@ CHIAKI_EXPORT uint64_t chiaki_video_receiver_get_sequence_missing_total(
     chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
 
     return total;
+}
+
+CHIAKI_EXPORT GameHubVideoReconstructionStats
+chiaki_video_receiver_get_reconstruction_stats(
+        ChiakiVideoReceiver *video_receiver)
+{
+	GameHubVideoReconstructionStats stats;
+
+	chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+	stats = video_receiver->reconstruction_stats;
+	chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
+
+	return stats;
 }
 
 CHIAKI_EXPORT void chiaki_video_receiver_stream_info(ChiakiVideoReceiver *video_receiver, ChiakiVideoProfile *profiles, size_t profiles_count)
@@ -239,11 +254,49 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
 	}
 }
 
+static void gamehub_record_reconstruction_result(
+        ChiakiVideoReceiver *video_receiver,
+        ChiakiFrameProcessorFlushResult result)
+{
+	uint64_t *counter = NULL;
+
+	switch(result)
+	{
+		case CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_SUCCESS:
+			counter = &video_receiver->reconstruction_stats.complete_without_fec;
+			break;
+
+		case CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_SUCCESS:
+			counter = &video_receiver->reconstruction_stats.fec_recovered;
+			break;
+
+		case CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED:
+			counter = &video_receiver->reconstruction_stats.fec_failed;
+			break;
+
+		case CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED:
+			counter = &video_receiver->reconstruction_stats.flush_failed;
+			break;
+	}
+
+	if(!counter)
+		return;
+
+	chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+
+	if(*counter < UINT64_MAX)
+		(*counter)++;
+
+	chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
+}
+
 static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *video_receiver)
 {
 	uint8_t *frame;
 	size_t frame_size;
 	ChiakiFrameProcessorFlushResult flush_result = chiaki_frame_processor_flush(&video_receiver->frame_processor, &frame, &frame_size);
+
+	gamehub_record_reconstruction_result(video_receiver, flush_result);
 
 	if(flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FAILED
 		|| flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED)

@@ -14,4 +14,15 @@ typedef struct gamehub_video_sequence_tracker_t
     uint64_t missing_total;
 } GameHubVideoSequenceTracker;
 
+
+// Cumulative reconstruction outcomes for one video receiver.
+// These counters describe flush results, not displayed frames.
+typedef struct gamehub_video_reconstruction_stats_t
+{
+    uint64_t complete_without_fec;
+    uint64_t fec_recovered;
+    uint64_t fec_failed;
+    uint64_t flush_failed;
+} GameHubVideoReconstructionStats;
+
 #endif // GAMEHUB_VIDEO_LOSS_H

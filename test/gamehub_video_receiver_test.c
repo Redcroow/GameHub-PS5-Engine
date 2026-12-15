@@ -2,6 +2,7 @@
 
 #include <chiaki/session.h>
 #include <chiaki/videoreceiver.h>
+#include <chiaki/fec.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,6 +150,23 @@ static uint64_t missing_total(ReceiverFixture *fixture)
         &fixture->receiver);
 }
 
+static bool reconstruction_stats_match(
+    ReceiverFixture *fixture,
+    uint64_t complete,
+    uint64_t recovered,
+    uint64_t fec_failed,
+    uint64_t flush_failed)
+{
+    const GameHubVideoReconstructionStats stats =
+        chiaki_video_receiver_get_reconstruction_stats(
+            &fixture->receiver);
+
+    return stats.complete_without_fec == complete &&
+           stats.fec_recovered == recovered &&
+           stats.fec_failed == fec_failed &&
+           stats.flush_failed == flush_failed;
+}
+
 // Split each known H264 sample into two source units.
 // One additional FEC unit is advertised but not needed.
 static void send_unit(
@@ -201,6 +219,159 @@ static void report(const char *name, bool ok)
         passed++;
 
     printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+}
+
+// Send a pre-encoded source or FEC unit to the real receiver.
+static void send_encoded_unit(
+    ReceiverFixture *fixture,
+    uint16_t index,
+    uint16_t unit,
+    uint8_t *data,
+    size_t size)
+{
+    ChiakiTakionAVPacket packet = {0};
+
+    packet.frame_index = index;
+    packet.is_video = true;
+    packet.unit_index = unit;
+    packet.units_in_frame_total = 3;
+    packet.units_in_frame_fec = 1;
+    packet.adaptive_stream_index = 0;
+    packet.data = data;
+    packet.data_size = size;
+
+    chiaki_video_receiver_av_packet(
+        &fixture->receiver, &packet);
+}
+
+// Recover a missing source unit using the real Chiaki FEC encoder.
+static void run_fec_recovery(
+    const char *name,
+    uint16_t missing_unit,
+    uint64_t initial_recovered)
+{
+    enum
+    {
+        SOURCE_COUNT = 2,
+        FEC_COUNT = 1,
+        PAYLOAD_SIZE = sizeof(h264_slice_i) / SOURCE_COUNT,
+        SOURCE_SIZE = PAYLOAD_SIZE + 2,
+        UNIT_SIZE = 32,
+        PADDING_SIZE = UNIT_SIZE - SOURCE_SIZE
+    };
+
+    _Static_assert(
+        sizeof(h264_slice_i) % SOURCE_COUNT == 0,
+        "H264 sample must split into equal source units");
+
+    _Static_assert(
+        SOURCE_SIZE <= UNIT_SIZE,
+        "Source unit exceeds FEC block size");
+
+    ReceiverFixture *fixture = fixture_create();
+
+    uint8_t *encoded = calloc(
+        SOURCE_COUNT + FEC_COUNT,
+        UNIT_SIZE);
+
+    bool ok = fixture != NULL &&
+              encoded != NULL &&
+              missing_unit < SOURCE_COUNT;
+
+    if (ok)
+    {
+        // Prepare padded source units with the big-endian
+        // padding length required by FrameProcessor.
+        for (size_t i = 0; i < SOURCE_COUNT; i++)
+        {
+            uint8_t *unit = encoded + i * UNIT_SIZE;
+
+            unit[0] = (uint8_t)(PADDING_SIZE >> 8);
+            unit[1] = (uint8_t)(PADDING_SIZE & 0xff);
+
+            memcpy(
+                unit + 2,
+                h264_slice_i + i * PAYLOAD_SIZE,
+                PAYLOAD_SIZE);
+        }
+
+        // Equal unit size and stride ensure correct parity placement.
+        ChiakiErrorCode err = chiaki_fec_encode(
+            encoded,
+            UNIT_SIZE,
+            UNIT_SIZE,
+            SOURCE_COUNT,
+            FEC_COUNT);
+
+        ok = err == CHIAKI_ERR_SUCCESS;
+    }
+
+    if (ok)
+    {
+        corrupt_requests = 0;
+        idr_requests = 0;
+
+        uint16_t received_unit =
+            missing_unit == 0 ? 1 : 0;
+
+        fixture->receiver.reconstruction_stats.fec_recovered =
+            initial_recovered;
+
+        const uint64_t expected_recovered =
+            initial_recovered == UINT64_MAX
+                ? UINT64_MAX
+                : initial_recovered + 1;
+
+        ok = reconstruction_stats_match(
+            fixture, 0, initial_recovered, 0, 0);
+
+        // Only one source unit arrives.
+        send_encoded_unit(
+            fixture,
+            1,
+            received_unit,
+            encoded + received_unit * UNIT_SIZE,
+            SOURCE_SIZE);
+
+        ok = reconstruction_stats_match(
+                 fixture, 0, initial_recovered, 0, 0) &&
+             fixture->frames_received == 0 &&
+             ok;
+
+        // The FEC unit must allow recovery of the missing source.
+        send_encoded_unit(
+            fixture,
+            1,
+            SOURCE_COUNT,
+            encoded + SOURCE_COUNT * UNIT_SIZE,
+            UNIT_SIZE);
+
+        ok = reconstruction_stats_match(
+                 fixture, 0, expected_recovered, 0, 0) &&
+             fixture->frames_received == 1 &&
+             fixture->headers_received == 1 &&
+             missing_total(fixture) == 0 &&
+             !fixture->unexpected_sample &&
+             corrupt_requests == 0 &&
+             idr_requests == 0 &&
+             ok;
+
+        // A subsequent complete frame must increment only
+        // the non-FEC reconstruction counter.
+        send_frame(fixture, 2, 0);
+
+        ok = reconstruction_stats_match(
+                 fixture, 1, expected_recovered, 0, 0) &&
+             fixture->frames_received == 2 &&
+             missing_total(fixture) == 0 &&
+             !fixture->unexpected_sample &&
+             ok;
+    }
+
+    free(encoded);
+    fixture_destroy(fixture);
+
+    report(name, ok);
 }
 
 typedef struct
@@ -399,6 +570,323 @@ int main(void)
 
         report("receiver isolation and new session", ok);
     }
+
+    // Verify successful reconstruction without FEC correction.
+    {
+        ReceiverFixture *fixture = fixture_create();
+        bool ok = fixture != NULL;
+
+        if (fixture)
+        {
+            // All counters must start at zero.
+            ok = reconstruction_stats_match(
+                fixture, 0, 0, 0, 0) && ok;
+
+            // An incomplete frame must not count as reconstructed.
+            send_unit(fixture, 1, 0, 0);
+
+            ok = reconstruction_stats_match(
+                fixture, 0, 0, 0, 0) && ok;
+
+            // Duplicate packets must not affect reconstruction stats.
+            send_unit(fixture, 1, 0, 0);
+
+            ok = reconstruction_stats_match(
+                fixture, 0, 0, 0, 0) && ok;
+
+            // Completing the frame must increment exactly one counter.
+            send_unit(fixture, 1, 0, 1);
+
+            ok = reconstruction_stats_match(
+                fixture, 1, 0, 0, 0) && ok;
+
+            // Reconstruction counters must accumulate across frames.
+            send_frame(fixture, 2, 0);
+
+            ok = reconstruction_stats_match(
+                fixture, 2, 0, 0, 0) && ok;
+
+            ok = ok &&
+                 fixture->frames_received == 2 &&
+                 fixture->headers_received == 1 &&
+                 missing_total(fixture) == 0 &&
+                 !fixture->unexpected_sample;
+
+            fixture_destroy(fixture);
+        }
+
+        report("reconstruction without FEC", ok);
+    }
+
+    run_fec_recovery(
+        "FEC recovery of second source unit", 1, 0);
+
+    run_fec_recovery(
+        "FEC recovery of first source unit", 0, 0);
+
+    // Verify consecutive failures with insufficient FEC data.
+    {
+        ReceiverFixture *fixture = fixture_create();
+        bool ok = fixture != NULL;
+
+        if (fixture)
+        {
+            corrupt_requests = 0;
+            idr_requests = 0;
+
+            fixture->session.connect_info.enable_idr_on_fec_failure =
+                false;
+
+            // Frame 1: receive only one of two source units.
+            // Neither the second source nor the FEC unit arrives.
+            send_unit(fixture, 1, 0, 0);
+
+            ok = reconstruction_stats_match(
+                fixture, 0, 0, 0, 0) && ok;
+
+            // Frame 2 forces reconstruction of incomplete frame 1.
+            send_unit(fixture, 2, 0, 0);
+
+            ok = reconstruction_stats_match(
+                     fixture, 0, 0, 1, 0) &&
+                 fixture->frames_received == 0 &&
+                 missing_total(fixture) == 0 &&
+                 ok;
+
+            // Frame 3 forces reconstruction of incomplete frame 2.
+            send_unit(fixture, 3, 0, 0);
+
+            ok = reconstruction_stats_match(
+                     fixture, 0, 0, 2, 0) &&
+                 fixture->frames_received == 0 &&
+                 missing_total(fixture) == 0 &&
+                 ok;
+
+            // Complete frame 3 to verify normal recovery.
+            send_unit(fixture, 3, 0, 1);
+
+            ok = reconstruction_stats_match(
+                     fixture, 1, 0, 2, 0) &&
+                 fixture->frames_received == 1 &&
+                 fixture->headers_received == 1 &&
+                 missing_total(fixture) == 0 &&
+                 corrupt_requests > 0 &&
+                 idr_requests == 0 &&
+                 !fixture->unexpected_sample &&
+                 ok;
+
+            fixture_destroy(fixture);
+        }
+
+        report("consecutive FEC failures", ok);
+    }
+
+    // Verify generic failure when no source units are expected.
+    {
+        ReceiverFixture *fixture = fixture_create();
+        bool ok = fixture != NULL;
+
+        if (fixture)
+        {
+            corrupt_requests = 0;
+            idr_requests = 0;
+
+            uint8_t data[32] = {0};
+
+            ChiakiTakionAVPacket packet = {0};
+
+            packet.frame_index = 1;
+            packet.is_video = true;
+            packet.unit_index = 0;
+            packet.units_in_frame_total = 1;
+            packet.units_in_frame_fec = 1;
+            packet.adaptive_stream_index = 0;
+            packet.data = data;
+            packet.data_size = sizeof(data);
+
+            // Zero source units cause a generic flush failure.
+            chiaki_video_receiver_av_packet(
+                &fixture->receiver, &packet);
+
+            ok = reconstruction_stats_match(
+                     fixture, 0, 0, 0, 1) &&
+                 fixture->frames_received == 0 &&
+                 missing_total(fixture) == 0 &&
+                 corrupt_requests == 0 &&
+                 idr_requests == 0 &&
+                 ok;
+
+            // The same malformed frame causes another attempt.
+            chiaki_video_receiver_av_packet(
+                &fixture->receiver, &packet);
+
+            ok = reconstruction_stats_match(
+                     fixture, 0, 0, 0, 2) &&
+                 fixture->frames_received == 0 &&
+                 ok;
+
+            // Moving to frame 2 retries the previous flush once.
+            send_frame(fixture, 2, 0);
+
+            ok = reconstruction_stats_match(
+                     fixture, 1, 0, 0, 3) &&
+                 fixture->frames_received == 1 &&
+                 fixture->headers_received == 1 &&
+                 missing_total(fixture) == 0 &&
+                 idr_requests == 0 &&
+                 !fixture->unexpected_sample &&
+                 ok;
+
+            fixture_destroy(fixture);
+        }
+
+        report("generic reconstruction failure", ok);
+    }
+
+    // Verify independent reconstruction statistics per receiver.
+    {
+        ReceiverFixture *first = fixture_create();
+        ReceiverFixture *second = fixture_create();
+
+        bool ok = first && second;
+
+        if (ok)
+        {
+            second->session.connect_info.enable_idr_on_fec_failure =
+                false;
+
+            send_frame(first, 1, 0);
+            send_frame(first, 2, 0);
+
+            send_unit(second, 1, 0, 0);
+            send_frame(second, 2, 0);
+
+            ok = reconstruction_stats_match(
+                     first, 2, 0, 0, 0) &&
+                 reconstruction_stats_match(
+                     second, 1, 0, 1, 0);
+
+            fixture_destroy(first);
+            first = fixture_create();
+
+            ok = ok &&
+                 first &&
+                 reconstruction_stats_match(
+                     first, 0, 0, 0, 0) &&
+                 reconstruction_stats_match(
+                     second, 1, 0, 1, 0);
+
+            if (first)
+            {
+                send_frame(first, 100, 0);
+
+                ok = reconstruction_stats_match(
+                         first, 1, 0, 0, 0) &&
+                     reconstruction_stats_match(
+                         second, 1, 0, 1, 0) &&
+                     ok;
+            }
+        }
+
+        fixture_destroy(first);
+        fixture_destroy(second);
+
+        report("reconstruction session isolation", ok);
+    }
+
+    // Verify saturation through actual reconstruction attempts.
+    {
+        ReceiverFixture *fixture = fixture_create();
+        bool ok = fixture != NULL;
+
+        if (fixture)
+        {
+            fixture->session.connect_info.enable_idr_on_fec_failure =
+                false;
+
+            const uint64_t max = UINT64_MAX;
+
+            // Seed counters near their limit in this
+            // single-threaded test fixture only.
+            fixture->receiver.reconstruction_stats.complete_without_fec =
+                max - 1;
+
+            fixture->receiver.reconstruction_stats.fec_failed =
+                max - 1;
+
+            fixture->receiver.reconstruction_stats.flush_failed =
+                max - 1;
+
+            uint8_t data[32] = {0};
+
+            ChiakiTakionAVPacket packet = {0};
+
+            packet.frame_index = 1;
+            packet.is_video = true;
+            packet.unit_index = 0;
+            packet.units_in_frame_total = 1;
+            packet.units_in_frame_fec = 1;
+            packet.adaptive_stream_index = 0;
+            packet.data = data;
+            packet.data_size = sizeof(data);
+
+            // Reach and exceed the generic failure counter limit.
+            chiaki_video_receiver_av_packet(
+                &fixture->receiver, &packet);
+
+            ok = reconstruction_stats_match(
+                     fixture, max - 1, 0, max - 1, max) &&
+                 ok;
+
+            chiaki_video_receiver_av_packet(
+                &fixture->receiver, &packet);
+
+            ok = reconstruction_stats_match(
+                     fixture, max - 1, 0, max - 1, max) &&
+                 ok;
+
+            // Reach and exceed the FEC failure counter limit.
+            send_unit(fixture, 2, 0, 0);
+            send_unit(fixture, 3, 0, 0);
+
+            ok = reconstruction_stats_match(
+                     fixture, max - 1, 0, max, max) &&
+                 ok;
+
+            send_unit(fixture, 4, 0, 0);
+
+            ok = reconstruction_stats_match(
+                     fixture, max - 1, 0, max, max) &&
+                 ok;
+
+            // Reach and exceed the complete frame counter limit.
+            send_unit(fixture, 4, 0, 1);
+
+            ok = reconstruction_stats_match(
+                     fixture, max, 0, max, max) &&
+                 ok;
+
+            send_frame(fixture, 5, 0);
+
+            ok = reconstruction_stats_match(
+                     fixture, max, 0, max, max) &&
+                 fixture->frames_received == 2 &&
+                 missing_total(fixture) == 0 &&
+                 !fixture->unexpected_sample &&
+                 ok;
+
+            fixture_destroy(fixture);
+        }
+
+        report("reconstruction counter saturation", ok);
+    }
+
+    // Verify that a real successful FEC reconstruction
+    // cannot overflow an already saturated counter.
+    run_fec_recovery(
+        "FEC recovery counter saturation",
+        1,
+        UINT64_MAX);
 
     printf("%u/%u integration scenarios passed\n",
            passed, total);

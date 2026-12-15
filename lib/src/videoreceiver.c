@@ -57,12 +57,16 @@ CHIAKI_EXPORT void chiaki_video_receiver_init(ChiakiVideoReceiver *video_receive
 	video_receiver->frames_lost = 0;
 	video_receiver->frames_lost_total = 0;
 	gamehub_video_sequence_reset(&video_receiver->sequence_tracker);
+	memset(&video_receiver->reference_stats, 0,
+			sizeof(video_receiver->reference_stats));
 	memset(&video_receiver->reconstruction_stats, 0,
 			sizeof(video_receiver->reconstruction_stats));
 	memset(video_receiver->reference_frames, -1, sizeof(video_receiver->reference_frames));
 	chiaki_bitstream_init(&video_receiver->bitstream, video_receiver->log, video_receiver->session->connect_info.video_profile.codec);
 	chiaki_mutex_init(&video_receiver->waiting_for_idr_mutex, false);
 	video_receiver->waiting_for_idr = false;
+	memset(&video_receiver->idr_stats, 0,
+			sizeof(video_receiver->idr_stats));
 	video_receiver->idr_request_last_ms = 0;
 	chiaki_mutex_init(&video_receiver->frames_lost_mutex, false);
 }
@@ -79,9 +83,40 @@ CHIAKI_EXPORT void chiaki_video_receiver_fini(ChiakiVideoReceiver *video_receive
 CHIAKI_EXPORT void chiaki_video_receiver_set_waiting_for_idr(ChiakiVideoReceiver *video_receiver, bool waiting_for_idr)
 {
 	chiaki_mutex_lock(&video_receiver->waiting_for_idr_mutex);
+	if(video_receiver->waiting_for_idr != waiting_for_idr)
+	{
+		uint64_t *counter = waiting_for_idr
+				? &video_receiver->idr_stats.idr_wait_entries
+				: &video_receiver->idr_stats.idr_wait_exits;
+
+		if(*counter < UINT64_MAX)
+			(*counter)++;
+	}
+
 	video_receiver->waiting_for_idr = waiting_for_idr;
 	if(waiting_for_idr)
 		video_receiver->idr_request_last_ms = chiaki_time_now_monotonic_ms();
+	chiaki_mutex_unlock(&video_receiver->waiting_for_idr_mutex);
+}
+
+static void gamehub_record_idr_request(
+        ChiakiVideoReceiver *video_receiver,
+        bool retry,
+        ChiakiErrorCode result)
+{
+	chiaki_mutex_lock(&video_receiver->waiting_for_idr_mutex);
+
+	uint64_t *counter = retry
+			? &video_receiver->idr_stats.idr_retry_requests
+			: &video_receiver->idr_stats.idr_initial_requests;
+
+	if(*counter < UINT64_MAX)
+		(*counter)++;
+
+	if(result != CHIAKI_ERR_SUCCESS &&
+			video_receiver->idr_stats.idr_request_failures < UINT64_MAX)
+		video_receiver->idr_stats.idr_request_failures++;
+
 	chiaki_mutex_unlock(&video_receiver->waiting_for_idr_mutex);
 }
 
@@ -102,6 +137,7 @@ static void video_receiver_retry_idr_request(ChiakiVideoReceiver *video_receiver
 		return;
 
 	ChiakiErrorCode err = stream_connection_send_idr_request(&video_receiver->session->stream_connection);
+	gamehub_record_idr_request(video_receiver, true, err);
 	if(err == CHIAKI_ERR_SUCCESS)
 		CHIAKI_LOGI(video_receiver->log, "Still waiting for IDR frame, requested it again");
 	else
@@ -147,6 +183,32 @@ chiaki_video_receiver_get_reconstruction_stats(
 	chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
 	stats = video_receiver->reconstruction_stats;
 	chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
+
+	return stats;
+}
+
+CHIAKI_EXPORT GameHubVideoReferenceStats
+chiaki_video_receiver_get_reference_stats(
+        ChiakiVideoReceiver *video_receiver)
+{
+	GameHubVideoReferenceStats stats;
+
+	chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+	stats = video_receiver->reference_stats;
+	chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
+
+	return stats;
+}
+
+CHIAKI_EXPORT GameHubVideoIdrStats
+chiaki_video_receiver_get_idr_stats(
+        ChiakiVideoReceiver *video_receiver)
+{
+	GameHubVideoIdrStats stats;
+
+	chiaki_mutex_lock(&video_receiver->waiting_for_idr_mutex);
+	stats = video_receiver->idr_stats;
+	chiaki_mutex_unlock(&video_receiver->waiting_for_idr_mutex);
 
 	return stats;
 }
@@ -312,6 +374,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 				if(!waiting_for_idr)
 				{
 					ChiakiErrorCode err = stream_connection_send_idr_request(&video_receiver->session->stream_connection);
+					gamehub_record_idr_request(video_receiver, false, err);
 					idr_request_sent = err == CHIAKI_ERR_SUCCESS;
 					if(err == CHIAKI_ERR_SUCCESS)
 					{
@@ -360,6 +423,13 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 			}
 			else
 			{
+				chiaki_mutex_lock(&video_receiver->waiting_for_idr_mutex);
+
+				if(video_receiver->idr_stats.idr_wait_frames_skipped < UINT64_MAX)
+					video_receiver->idr_stats.idr_wait_frames_skipped++;
+
+				chiaki_mutex_unlock(&video_receiver->waiting_for_idr_mutex);
+
 				CHIAKI_LOGV(video_receiver->log, "Skipping P-frame %d while waiting for IDR", (int)video_receiver->frame_index_cur);
 				video_receiver_retry_idr_request(video_receiver);
 				video_receiver->frame_index_prev = video_receiver->frame_index_cur;
@@ -380,6 +450,12 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 						if(chiaki_bitstream_slice_set_reference_frame(&video_receiver->bitstream, frame, frame_size, i))
 						{
 							recovered = true;
+							chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
+
+							if(video_receiver->reference_stats.reference_replaced < UINT64_MAX)
+								video_receiver->reference_stats.reference_replaced++;
+
+							chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
 							CHIAKI_LOGW(video_receiver->log, "Missing reference frame %d for decoding frame %d -> changed to %d", (int)ref_frame_index, (int)video_receiver->frame_index_cur, (int)ref_frame_index_new);
 						}
 						break;
@@ -391,6 +467,9 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
 					chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
 					video_receiver->frames_lost++;
 					video_receiver->frames_lost_total++;
+
+					if(video_receiver->reference_stats.reference_rejected < UINT64_MAX)
+						video_receiver->reference_stats.reference_rejected++;
 					chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
 					CHIAKI_LOGW(video_receiver->log, "Missing reference frame %d for decoding frame %d", (int)ref_frame_index, (int)video_receiver->frame_index_cur);
 				}

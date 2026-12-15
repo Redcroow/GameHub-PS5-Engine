@@ -122,6 +122,7 @@ target_compile_features(gamehub-video-receiver-test
 target_compile_definitions(gamehub-video-receiver-test PRIVATE
     stream_connection_send_corrupt_frame=gamehub_test_send_corrupt_frame
     stream_connection_send_idr_request=gamehub_test_send_idr_request
+    chiaki_time_now_monotonic_us=gamehub_test_time_now_monotonic_us
 )
 
 target_link_libraries(gamehub-video-receiver-test

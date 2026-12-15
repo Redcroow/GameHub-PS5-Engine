@@ -36,10 +36,12 @@ typedef struct chiaki_video_receiver_t
 	int32_t frames_lost_total;
 	GameHubVideoSequenceTracker sequence_tracker;
 	GameHubVideoReconstructionStats reconstruction_stats;
+	GameHubVideoReferenceStats reference_stats;
 	int32_t reference_frames[16];
 	ChiakiBitstream bitstream;
 	ChiakiMutex waiting_for_idr_mutex;
 	bool waiting_for_idr;
+	GameHubVideoIdrStats idr_stats;
 	uint64_t idr_request_last_ms; // when the IDR being waited for was last requested
 	ChiakiMutex frames_lost_mutex;
 } ChiakiVideoReceiver;
@@ -62,6 +64,8 @@ CHIAKI_EXPORT bool chiaki_video_receiver_get_waiting_for_idr(ChiakiVideoReceiver
 CHIAKI_EXPORT int32_t chiaki_video_receiver_get_frames_lost_total(ChiakiVideoReceiver *video_receiver);
 CHIAKI_EXPORT uint64_t chiaki_video_receiver_get_sequence_missing_total(ChiakiVideoReceiver *video_receiver);
 CHIAKI_EXPORT GameHubVideoReconstructionStats chiaki_video_receiver_get_reconstruction_stats(ChiakiVideoReceiver *video_receiver);
+CHIAKI_EXPORT GameHubVideoReferenceStats chiaki_video_receiver_get_reference_stats(ChiakiVideoReceiver *video_receiver);
+CHIAKI_EXPORT GameHubVideoIdrStats chiaki_video_receiver_get_idr_stats(ChiakiVideoReceiver *video_receiver);
 
 static inline ChiakiVideoReceiver *chiaki_video_receiver_new(struct chiaki_session_t *session, ChiakiPacketStats *packet_stats)
 {

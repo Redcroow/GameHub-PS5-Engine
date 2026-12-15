@@ -3718,7 +3718,9 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
 
     double queue_origin = queuePtsOriginCached();
     queue_depth = queue_depth_cached.loadAcquire();
-    const bool have_state_lock = placebo_state_mutex.tryLock();
+    std::unique_lock<QMutex> state_lock(
+        placebo_state_mutex, std::try_to_lock);
+    const bool have_state_lock = state_lock.owns_lock();
     if (have_state_lock) {
         queue_origin = queue_pts_origin;
         queue_depth = pl_queue_num_frames(placebo_queue);
@@ -3822,7 +3824,7 @@ bool QmlMainWindow::storePendingFrame(ChiakiFfmpegFrame &frame, bool take_owners
             startup_first_real_frame_queued_pending_visibility.storeRelease(1);
 
     if (have_state_lock)
-        placebo_state_mutex.unlock();
+        state_lock.unlock();
 
     if (take_ownership)
         frame.frame = nullptr;

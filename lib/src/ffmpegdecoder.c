@@ -77,6 +77,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_ffmpeg_decoder_init(ChiakiFfmpegDecoder *de
 	decoder->hdr_enabled = codec == CHIAKI_CODEC_H265_HDR;
 	decoder->frames_lost = 0;
 	decoder->frame_recovered = false;
+	decoder->telemetry = (GameHubFfmpegDecoderStats){0};
 	decoder->synthetic_packet_pts = 0;
 	decoder->synthetic_framerate = (AVRational){max_fps > 0 ? (int)max_fps : 60, 1};
 	decoder->synthetic_time_base = (AVRational){1, 1000000};
@@ -238,11 +239,68 @@ CHIAKI_EXPORT void chiaki_ffmpeg_decoder_fini(ChiakiFfmpegDecoder *decoder)
 	chiaki_mutex_fini(&decoder->mutex);
 }
 
+static void gamehub_ffmpeg_increment_counter(uint64_t *counter)
+{
+	if(*counter < UINT64_MAX)
+		(*counter)++;
+}
+
+static void gamehub_ffmpeg_record_receive_result(
+        ChiakiFfmpegDecoder *decoder,
+        int result,
+        bool draining_buffer)
+{
+	if(result == 0)
+		return;
+
+	if(result == AVERROR(EAGAIN))
+	{
+		if(draining_buffer)
+			gamehub_ffmpeg_increment_counter(
+					&decoder->telemetry.buffer_drain_eagain);
+	}
+	else if(result == AVERROR_EOF)
+	{
+		gamehub_ffmpeg_increment_counter(
+				&decoder->telemetry.receive_eof);
+	}
+	else
+	{
+		gamehub_ffmpeg_increment_counter(
+				&decoder->telemetry.receive_errors);
+	}
+}
+
+static void gamehub_ffmpeg_record_upstream_losses(
+        ChiakiFfmpegDecoder *decoder,
+        int32_t frames_lost)
+{
+	if(frames_lost < 0)
+	{
+		gamehub_ffmpeg_increment_counter(
+				&decoder->telemetry.upstream_negative_loss_reports);
+		return;
+	}
+
+	if(frames_lost == 0)
+		return;
+
+	uint64_t amount = (uint64_t)frames_lost;
+	uint64_t *total =
+			&decoder->telemetry.upstream_reported_lost_frames;
+
+	if(amount > UINT64_MAX - *total)
+		*total = UINT64_MAX;
+	else
+		*total += amount;
+}
+
 CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
 	ChiakiFfmpegDecoder *decoder = user;
 
 	chiaki_mutex_lock(&decoder->mutex);
+	gamehub_ffmpeg_record_upstream_losses(decoder, frames_lost);
 	decoder->frames_lost += frames_lost;
 	decoder->frame_recovered = frame_recovered;
 	gamehub_ffmpeg_update_sample_timing(
@@ -259,6 +317,15 @@ CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_video_sample_cb(uint8_t *buf, size_t bu
 		decoder->synthetic_packet_pts += synthetic_duration_pts * (int64_t)frames_lost;
 
 	AVPacket *packet = av_packet_alloc();
+	if(!packet)
+	{
+		gamehub_ffmpeg_increment_counter(
+				&decoder->telemetry.packet_allocation_failures);
+		CHIAKI_LOGE(decoder->log, "Failed to alloc AVPacket");
+		chiaki_mutex_unlock(&decoder->mutex);
+		return false;
+	}
+
 	packet->data = buf;
 	packet->size = buf_size;
 	packet->pts = decoder->synthetic_packet_pts;
@@ -279,21 +346,34 @@ send_packet:
 			AVFrame *frame = av_frame_alloc();
 			if(!frame)
 			{
+				gamehub_ffmpeg_increment_counter(
+						&decoder->telemetry.frame_allocation_failures);
 				CHIAKI_LOGE(decoder->log, "Failed to alloc AVFrame");
 				goto hell;
 			}
 			r = avcodec_receive_frame(decoder->codec_context, frame);
+			gamehub_ffmpeg_record_receive_result(decoder, r, true);
 			av_frame_free(&frame);
 			if(r != 0)
 			{
 				CHIAKI_LOGE(decoder->log, "Failed to pull frame from full codec buffer");
 				goto hell;
 			}
+			if(decoder->telemetry.buffer_frames_dropped < UINT64_MAX)
+				decoder->telemetry.buffer_frames_dropped++;
+
 			decoder->frames_lost++;
 			goto send_packet;
 		}
 		else
 		{
+			if(r == AVERROR_EOF)
+				gamehub_ffmpeg_increment_counter(
+						&decoder->telemetry.send_eof);
+			else
+				gamehub_ffmpeg_increment_counter(
+						&decoder->telemetry.send_errors);
+
 			char errbuf[128];
 			av_make_error_string(errbuf, sizeof(errbuf), r);
 			CHIAKI_LOGE(decoder->log, "Failed to push frame: %s", errbuf);
@@ -308,6 +388,18 @@ hell:
 	av_packet_free(&packet);
 	chiaki_mutex_unlock(&decoder->mutex);
 	return false;
+}
+
+CHIAKI_EXPORT GameHubFfmpegDecoderStats
+chiaki_ffmpeg_decoder_get_stats(ChiakiFfmpegDecoder *decoder)
+{
+	GameHubFfmpegDecoderStats stats;
+
+	chiaki_mutex_lock(&decoder->mutex);
+	stats = decoder->telemetry;
+	chiaki_mutex_unlock(&decoder->mutex);
+
+	return stats;
 }
 
 CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDecoder *decoder, int32_t *frames_lost)
@@ -329,11 +421,16 @@ CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDec
 		{
 			next_frame = av_frame_alloc();
 			if(!next_frame)
+			{
+				gamehub_ffmpeg_increment_counter(
+						&decoder->telemetry.frame_allocation_failures);
 				break;
+			}
 		}
 		frame_last = frame;
 		frame = next_frame;
 		int r = avcodec_receive_frame(decoder->codec_context, frame);
+		gamehub_ffmpeg_record_receive_result(decoder, r, false);
 		if(r)
 		{
 			if(r != AVERROR(EAGAIN))
@@ -342,6 +439,10 @@ CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDec
 			frame = frame_last;
 			break;
 		}
+
+		// A newer frame successfully replaced the previous one.
+		if(frame_last && decoder->telemetry.latest_frame_dropped < UINT64_MAX)
+			decoder->telemetry.latest_frame_dropped++;
 	}
 	*frames_lost = decoder->frames_lost;
 	bool recovered = false;

@@ -135,3 +135,45 @@ add_test(NAME gamehub-video-receiver
 set_tests_properties(gamehub-video-receiver PROPERTIES
     TIMEOUT 20
 )
+
+# GameHub FFmpeg decoder telemetry tests with controlled codec outcomes.
+if(CHIAKI_ENABLE_FFMPEG_DECODER)
+    add_library(gamehub-ffmpeg-decoder-test-object OBJECT
+        ../lib/src/ffmpegdecoder.c
+    )
+
+    target_compile_features(gamehub-ffmpeg-decoder-test-object
+        PRIVATE c_std_11
+    )
+
+    target_compile_definitions(gamehub-ffmpeg-decoder-test-object PRIVATE
+        avcodec_send_packet=gamehub_test_avcodec_send_packet
+        avcodec_receive_frame=gamehub_test_avcodec_receive_frame
+        av_packet_alloc=gamehub_test_av_packet_alloc
+        av_frame_alloc=gamehub_test_av_frame_alloc
+    )
+
+    target_link_libraries(gamehub-ffmpeg-decoder-test-object PRIVATE
+        chiaki-lib FFMPEG::avcodec FFMPEG::avutil
+    )
+
+    add_executable(gamehub-ffmpeg-decoder-telemetry-test
+        gamehub_ffmpeg_decoder_telemetry_test.c
+        $<TARGET_OBJECTS:gamehub-ffmpeg-decoder-test-object>
+    )
+
+    target_compile_features(gamehub-ffmpeg-decoder-telemetry-test
+        PRIVATE c_std_11
+    )
+
+    target_link_libraries(gamehub-ffmpeg-decoder-telemetry-test PRIVATE
+        chiaki-lib FFMPEG::avcodec FFMPEG::avutil
+    )
+
+    add_test(NAME gamehub-ffmpeg-decoder-telemetry
+             COMMAND gamehub-ffmpeg-decoder-telemetry-test)
+
+    set_tests_properties(gamehub-ffmpeg-decoder-telemetry PROPERTIES
+        TIMEOUT 20
+    )
+endif()

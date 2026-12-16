@@ -15,6 +15,14 @@ function directory(p) {
 }
 
 async function main() {
+  const mode = process.env.GAMEHUB_TEST_SESSION_MODE ?? 'lan'
+  check(['lan', 'wan'].includes(mode), 'Invalid session test mode')
+
+  const remoteMode = mode === 'wan'
+  const startCommand = remoteMode ? 'session.start.remote' : 'session.start'
+
+  console.log('[INFO] Session test mode: ' + mode.toUpperCase())
+
   check(process.platform === 'win32', 'Windows is required')
   check(process.env.APPDATA && path.isAbsolute(process.env.APPDATA), 'APPDATA unavailable')
   check(process.env.GAMEHUB_TEST_APP_ROOT && path.isAbsolute(process.env.GAMEHUB_TEST_APP_ROOT), 'Explicit GAMEHUB_TEST_APP_ROOT is required')
@@ -68,7 +76,33 @@ async function main() {
   let subscribed = false
   let received = 0
   const validate = s => {
-    check(s && Object.keys(s).sort().join(',') === 'consoleId,error,phase', 'Invalid public session shape')
+    check(s && typeof s === 'object' && !Array.isArray(s), 'Invalid session snapshot')
+
+    const connected = s.phase === 'connected'
+    const ready = connected && s.videoReady === true
+
+    const expectedKeys = ready && !remoteMode
+      ? 'consoleId,error,localAddress,phase,videoReady'
+      : connected
+        ? 'consoleId,error,phase,videoReady'
+        : 'consoleId,error,phase'
+
+    check(
+      Object.keys(s).sort().join(',') === expectedKeys,
+      'Invalid native session status shape'
+    )
+
+    if (connected) {
+      check(typeof s.videoReady === 'boolean', 'Invalid video readiness')
+    }
+
+    if (ready && !remoteMode) {
+      check(
+        typeof s.localAddress === 'string' &&
+        require('node:net').isIP(s.localAddress) !== 0,
+        'Invalid native local destination'
+      )
+    }
     check(['idle','starting','connected','stopping','ended','failed'].includes(s.phase), 'Unknown session phase')
     check(typeof s.error === 'string', 'Invalid error type')
     check(s.consoleId === null || (typeof s.consoleId === 'string' && /^[0-9a-f]{12}$/.test(s.consoleId) && s.consoleId !== '000000000000'), 'Invalid public identity')
@@ -77,7 +111,15 @@ async function main() {
   const event = frame => {
     check(subscribed && frame.event === 'session.changed', 'Unexpected event')
     const s = validate(frame.data)
-    check(!latest || s.phase !== latest.phase || s.consoleId !== latest.consoleId || s.error !== latest.error, 'Duplicate session snapshot')
+    check(
+      !latest ||
+      s.phase !== latest.phase ||
+      s.consoleId !== latest.consoleId ||
+      s.error !== latest.error ||
+      s.videoReady !== latest.videoReady ||
+      s.localAddress !== latest.localAddress,
+      'Duplicate session snapshot'
+    )
     latest = s
     received++
     console.log('[EVENT] session.changed: ' + s.phase)
@@ -93,7 +135,7 @@ async function main() {
       return response
     }
   }
-  const waitPhase = async (target, wanted, timeout) => {
+  const waitPhase = async (target, wanted, timeout, requireVideo = false) => {
     let timerId
     const expired = new Promise((_, reject) => {
       timerId = setTimeout(() => reject(new TestFailure('No expected session event before timeout')), timeout)
@@ -101,8 +143,26 @@ async function main() {
     try {
       await Promise.race([expired, (async () => {
         for (;;) {
-          if (latest?.phase === wanted) {
+          if (
+            latest?.phase === wanted &&
+            (!requireVideo || latest.videoReady === true)
+          ) {
             check(latest.consoleId === target.id && latest.error === '', 'Invalid target or terminal error')
+
+            if (requireVideo) {
+              if (remoteMode) {
+                check(
+                  !Object.hasOwn(latest, 'localAddress'),
+                  'Remote session exposed a local destination'
+                )
+              } else {
+                check(
+                  latest.localAddress === target.address,
+                  'Native destination differs from selected local target'
+                )
+              }
+            }
+
             return
           }
           check(latest?.phase !== 'failed' && (wanted === 'ended' || latest?.phase !== 'ended'), 'Unexpected terminal session state')
@@ -140,7 +200,14 @@ async function main() {
       const s = await snapshot()
       const registered = s.consoles.filter(c => c.type === 'ps5' && c.registered === true)
       check(registered.length <= 1, 'Multiple associated PS5 consoles; no automatic choice')
-      if (s.discoveryState === 'running' && registered.length === 1 && registered[0].reachable && registered[0].powerState === 'ready') {
+      if (
+        s.discoveryState === 'running' &&
+        registered.length === 1 &&
+        (remoteMode
+          ? registered[0].reachable === false
+          : registered[0].reachable === true &&
+            registered[0].powerState === 'ready')
+      ) {
         const target = registered[0]
         check(/^[0-9a-f]{12}$/.test(target.id) && target.id !== '000000000000', 'Invalid target identity')
         check(expected === null || target.id === expected, 'Associated target changed')
@@ -148,8 +215,75 @@ async function main() {
       }
       await delay(500)
     }
-    throw new TestFailure('No associated powered-on PS5 available; leave the console on')
+    throw new TestFailure(
+      remoteMode
+        ? 'No registered unreachable LAN target; verify the external network'
+        : 'No associated powered-on PS5 available; leave the console on'
+    )
   }
+  const prepareRemote = async target => {
+    const psn = await result('psn.status')
+
+    check(
+      psn?.credentialsStored === true,
+      'Existing PSN authentication required'
+    )
+
+    console.log('[PASS] Existing PSN authentication available')
+
+    const deadline = performance.now() + 75000
+
+    let remote = await result('remote.status')
+
+    if (
+      remote?.phase !== 'refreshing' &&
+      (
+        remote?.phase !== 'ready' ||
+        !Array.isArray(remote.candidateConsoleIds) ||
+        !remote.candidateConsoleIds.includes(target.id)
+      )
+    ) {
+      check(
+        await result('remote.refresh') === 'accepted',
+        'Remote discovery request rejected'
+      )
+
+      remote = await result('remote.status')
+    }
+
+    while (remote?.phase === 'refreshing') {
+      check(
+        performance.now() < deadline,
+        'Remote discovery exceeded timeout'
+      )
+
+      await delay(250)
+      remote = await result('remote.status')
+    }
+
+    check(
+      performance.now() < deadline &&
+      remote?.phase === 'ready' &&
+      Array.isArray(remote.candidateConsoleIds) &&
+      remote.candidateConsoleIds.includes(target.id),
+      'Registered remote candidate unavailable'
+    )
+
+    const current = await snapshot()
+    const matches = current.consoles.filter(
+      c => c.id === target.id && c.registered === true
+    )
+
+    check(
+      current.discoveryState === 'running' &&
+      matches.length === 1 &&
+      matches[0].reachable === false,
+      'Target changed or became locally reachable'
+    )
+
+    console.log('[PASS] Exact registered PSN candidate confirmed')
+  }
+
   const run = async () => {
     const ready = await next()
     check(ready?.type === 'ready' && ready.version === 1, 'Invalid engine readiness')
@@ -159,16 +293,35 @@ async function main() {
     console.log('[PASS] Initial session subscription baseline')
     check(await result('discovery.start') === 'accepted', 'Discovery start rejected')
     const target = await readyTarget()
-    check(await result('session.start', {consoleId: target.id}) === 'accepted', 'Session request not accepted')
-    await waitPhase(target, 'connected', 75000)
-    console.log('[PASS] Real connection received by event without session.status polling')
+
+    if (remoteMode) {
+      await prepareRemote(target)
+    }
+
+    check(
+      await result(startCommand, {consoleId: target.id}) === 'accepted',
+      'Session request not accepted'
+    )
+
+    await waitPhase(
+      target,
+      'connected',
+      remoteMode ? 280000 : 100000,
+      true
+    )
+    console.log('[PASS] Real connection and video readiness received by event without session.status polling')
+    console.log(
+      remoteMode
+        ? '[PASS] Remote session exposes no local destination'
+        : '[PASS] Native local destination confirmed by event'
+    )
     await healthy(target)
-    const duplicate = await request('session.start', {consoleId: target.id})
+    const duplicate = await request(startCommand, {consoleId: target.id})
     check(!duplicate.ok && duplicate.error?.code === 'session_busy', 'Concurrent session accepted')
     console.log('[INFO] Play briefly; leave the window open. IPC will disconnect in 20 seconds.')
     await delay(20000)
     check(await result('session.stop') === 'accepted', 'IPC stop not accepted')
-    await waitPhase(target, 'ended', 30000)
+    await waitPhase(target, 'ended', remoteMode ? 100000 : 30000)
     console.log('[PASS] End received by event without session.status polling')
     check(received >= 2, 'Expected connection and end events')
     await healthy(target)

@@ -88,7 +88,33 @@ async function main() {
   }
   const status = async () => {
     const s = await result('session.status')
-    check(s && Object.keys(s).sort().join(',') === 'consoleId,error,phase', 'Invalid public session status shape')
+    check(s && typeof s === 'object' && !Array.isArray(s), 'Invalid session snapshot')
+
+    const connected = s.phase === 'connected'
+    const ready = connected && s.videoReady === true
+
+    const expectedKeys = ready
+      ? 'consoleId,error,localAddress,phase,videoReady'
+      : connected
+        ? 'consoleId,error,phase,videoReady'
+        : 'consoleId,error,phase'
+
+    check(
+      Object.keys(s).sort().join(',') === expectedKeys,
+      'Invalid native session status shape'
+    )
+
+    if (connected) {
+      check(typeof s.videoReady === 'boolean', 'Invalid video readiness')
+    }
+
+    if (ready) {
+      check(
+        typeof s.localAddress === 'string' &&
+        require('node:net').isIP(s.localAddress) !== 0,
+        'Invalid native local destination'
+      )
+    }
     check(['idle','starting','connected','stopping','ended','failed'].includes(s.phase), 'Unknown session phase')
     check(typeof s.error === 'string', 'Invalid public error type')
     check(s.consoleId === null || (typeof s.consoleId === 'string' && /^[0-9a-f]{12}$/.test(s.consoleId)), 'Invalid public identity')
@@ -119,13 +145,18 @@ async function main() {
   }
   const start = async target => {
     check(await result('session.start', {consoleId: target.id}) === 'accepted', 'Session request not accepted')
-    console.log('[PASS] Session start accepted; waiting for real Remote Play connection')
-    const deadline = Date.now() + 75000
+    console.log('[PASS] Session start accepted; waiting for real Remote Play video')
+    const deadline = Date.now() + 100000
     while (Date.now() < deadline) {
       const s = await status()
       check(s.consoleId === target.id, 'Session identity changed')
-      if (s.phase === 'connected') {
+      if (s.phase === 'connected' && s.videoReady === true) {
         check(s.error === '', 'Connected status contains an error')
+        check(
+          s.localAddress === target.address,
+          'Native destination differs from selected local target'
+        )
+        console.log('[PASS] Native local destination confirmed')
         console.log('[PASS] Native Remote Play connection confirmed')
         await healthy(target)
         const duplicate = await request('session.start', {consoleId: target.id})
@@ -133,7 +164,7 @@ async function main() {
         console.log('[PASS] Duplicate session refused; discovery and IPC still running')
         return
       }
-      check(s.phase === 'starting', 'Session ended or failed before connection')
+      check(['starting', 'connected'].includes(s.phase), 'Session ended or failed before video readiness')
       await delay(500)
     }
     throw new TestFailure('Native session did not connect before timeout')

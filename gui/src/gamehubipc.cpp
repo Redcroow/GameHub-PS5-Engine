@@ -534,6 +534,7 @@ public:
         locked = true;
         console_id = id;
         source_window = source;
+        local_address.clear();
         remote_session = via_psn;
         activation_attempted = false;
         presentation_revealed = false;
@@ -841,6 +842,7 @@ private:
                 // Discovery resolved the LAN target. Keep the existing local profile.
                 info.video_profile = settings.GetVideoProfileLocalPS5();
             }
+            local_address = remote_session ? QString() : address;
             backend->createSession(info);
             if(!backend->qmlSession()) {
                 failure = QStringLiteral("session_start_failed");
@@ -921,6 +923,7 @@ private:
             window->hide();
         error = failure;
         phase = error.isEmpty() ? QStringLiteral("ended") : QStringLiteral("failed");
+        local_address.clear();
         ReleaseLock();
         Publish();
     }
@@ -942,6 +945,8 @@ private:
             if(!video_ready && window && window->isVisible() && window->hasVideo())
                 video_ready = true;
             snapshot.insert("videoReady", video_ready);
+            if(video_ready && !remote_session && !local_address.isEmpty())
+                snapshot.insert("localAddress", local_address);
         }
         mailbox.PublishSession(std::move(snapshot));
     }
@@ -976,6 +981,7 @@ private:
     QString failure;
     QString console_id;
     QString source_window;
+    QString local_address;
 };
 
 // Only the transport worker writes protocol messages. Never log their contents.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #pragma once
 #include "gamehub_decoder_telemetry.h"
+#include "../include/gamehub_presentation_telemetry.h"
 #include <chiaki/streamconnection.h>
 #include <chiaki/ffmpegdecoder.h>
 #include <QJsonObject>
@@ -214,6 +215,51 @@ inline QJsonObject telemetryJson(const GameHubStreamTelemetry &s)
             {"video_final", s.video_available ? QJsonValue(s.video_final) : telemetryNull()},
             {"packets", s.packets_available ? QJsonValue(telemetryJson(s.packets)) : telemetryNull()},
             {"measured_bitrate_mbps", bitrate_valid ? QJsonValue(s.measured_bitrate_mbps) : telemetryNull()}};
+}
+inline QJsonValue presentationTimingJson(const PresentationTiming &t)
+{
+    if (!t.samples) return telemetryNull();
+    return QJsonObject{{"samples", telemetryUnsigned(t.samples)},
+        {"sum_us", telemetryUnsigned(t.sum_us)}, {"min_us", telemetryUnsigned(t.min_us)},
+        {"max_us", telemetryUnsigned(t.max_us)}, {"last_us", telemetryUnsigned(t.last_us)},
+        {"over_20ms", telemetryUnsigned(t.over_20ms)}, {"over_25ms", telemetryUnsigned(t.over_25ms)},
+        {"over_33ms", telemetryUnsigned(t.over_33ms)}, {"over_50ms", telemetryUnsigned(t.over_50ms)},
+        {"saturated", t.saturated}};
+}
+inline QJsonObject telemetryJson(const PresentationSnapshot &s)
+{
+    const auto t = [&s](PresentationMetric m) {
+        return presentationTimingJson(s.timing[static_cast<std::size_t>(m)]);
+    };
+    const auto k = [&s](PresentationKind kind) {
+        return telemetryUnsigned(s.kinds[static_cast<std::size_t>(kind)]);
+    };
+    const auto e = [&s](PresentationEvent event) {
+        return telemetryUnsigned(s.errors[static_cast<std::size_t>(event)]);
+    };
+    return {{"immediate_completions", telemetryUnsigned(s.immediate)},
+        {"deferred_completions", telemetryUnsigned(s.deferred)},
+        {"no_video_mix", k(PresentationKind::NoVideoMix)},
+        {"direct_new_mapping", k(PresentationKind::DirectNewMapping)},
+        {"direct_retained_mapping", k(PresentationKind::DirectRetainedMapping)},
+        {"queued_video_mix", k(PresentationKind::QueuedVideoMix)},
+        {"acquire_failed", e(PresentationEvent::AcquireFailed)},
+        {"render_failed", e(PresentationEvent::RenderFailed)},
+        {"submit_failed", e(PresentationEvent::SubmitFailed)},
+        {"missed_records", telemetryUnsigned(s.missed_records)},
+        {"missed_completions", telemetryUnsigned(s.missed_completions)},
+        {"clock_discontinuities", telemetryUnsigned(s.clock_discontinuities)},
+        {"last_completion_us", s.last_completion_us > 0 ? telemetrySigned(s.last_completion_us) : telemetryNull()},
+        {"target_interval_us", s.target_interval_us > 0 ? telemetrySigned(s.target_interval_us) : telemetryNull()},
+        {"timing", QJsonObject{{"acquire", t(PresentationMetric::Acquire)},
+            {"render_image", t(PresentationMetric::RenderImage)},
+            {"acquire_to_submit_ready", t(PresentationMetric::AcquireToSubmitReady)},
+            {"pacing_wait", t(PresentationMetric::PacingWait)},
+            {"deferred_queue_wait", t(PresentationMetric::DeferredQueueWait)},
+            {"submit", t(PresentationMetric::Submit)}, {"swap", t(PresentationMetric::Swap)},
+            {"request_to_completion", t(PresentationMetric::RequestToCompletion)},
+            {"completion_interval", t(PresentationMetric::CompletionInterval)},
+            {"fresh_direct_interval", t(PresentationMetric::FreshDirectInterval)}}}};
 }
 inline QJsonObject telemetryEnvelope(const QJsonValue &sample = telemetryNull())
 {

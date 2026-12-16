@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-AGPL-3.0-only-OpenSSL
 #include "../src/gamehub_decoder_telemetry.h"
+#include "../include/gamehub_presentation_telemetry.h"
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -12,6 +13,78 @@ static void check(bool condition, const char *description)
 #define CHECK(x) check((x), #x)
 int main()
 {
+    {
+        PresentationTelemetry p;
+        using M = PresentationMetric;
+        using K = PresentationKind;
+        const auto index = [](M m) { return static_cast<std::size_t>(m); };
+        CHECK(!p.snapshot());
+        p.duration(M::Acquire, 1, 1000);
+        p.reset(true);
+        CHECK(p.snapshot()->timing[index(M::Acquire)].samples == 0);
+        p.duration(M::Acquire, 100, 100);
+        p.duration(M::Acquire, 100, 3100);
+        p.duration(M::Acquire, 100, 99);
+        p.duration(M::Acquire, 0, 100);
+        p.event(PresentationEvent::AcquireFailed);
+        p.completion(K::DirectNewMapping, false, 1000, 2000, 3000, 16667);
+        p.completion(K::DirectRetainedMapping, true, 18000, 19000, 19667, 16667);
+        p.completion(K::DirectNewMapping, false, 51000, 52000, 53001, 16667);
+        auto s = p.snapshot().value();
+        CHECK(s.immediate == 2 && s.deferred == 1);
+        CHECK(s.kinds[1] == 2 && s.kinds[2] == 1);
+        CHECK(s.errors[0] == 1);
+        CHECK(s.timing[index(M::Acquire)].samples == 2);
+        CHECK(s.timing[index(M::Acquire)].min_us == 0);
+        CHECK(s.timing[index(M::Acquire)].sum_us == 3000);
+        CHECK(s.timing[index(M::CompletionInterval)].samples == 2);
+        CHECK(s.timing[index(M::CompletionInterval)].sum_us == 50001);
+        CHECK(s.timing[index(M::CompletionInterval)].over_33ms == 1);
+        CHECK(s.timing[index(M::FreshDirectInterval)].samples == 1);
+        CHECK(s.timing[index(M::FreshDirectInterval)].max_us == 50001);
+        CHECK(s.timing[index(M::FreshDirectInterval)].over_50ms == 1);
+        CHECK(s.timing[index(M::Swap)].samples == 3);
+        p.completion(K::NoVideoMix, false, 54000, 55000, 56000, 16667);
+        p.completion(K::DirectNewMapping, false, 57000, 58000, 59000, 16667);
+        CHECK(p.snapshot()->timing[index(M::FreshDirectInterval)].samples == 1);
+        p.completion(K::DirectNewMapping, false, 100, 200, 300, 16667);
+        CHECK(p.snapshot()->clock_discontinuities == 1);
+        CHECK(p.snapshot()->timing[index(M::FreshDirectInterval)].samples == 1);
+        p.reset(false);
+        CHECK(!p.snapshot());
+        p.reset(true);
+        CHECK(p.snapshot()->immediate == 0);
+        CHECK(p.snapshot()->timing[index(M::CompletionInterval)].samples == 0);
+        PresentationTiming full;
+        full.add(UINT64_MAX); full.add(1);
+        CHECK(full.saturated && full.samples == 1 && full.sum_us == UINT64_MAX);
+        // Contention: writers never wait for the reader, and losses are visible.
+        std::atomic<bool> finished{false};
+        std::thread producer([&] {
+            for (std::int64_t i = 1; i <= 20000; ++i)
+                p.completion(K::DirectNewMapping, false, i * 100, i * 100 + 1, i * 100 + 2, 100);
+            finished.store(true, std::memory_order_release);
+        });
+        std::uint64_t previous = 0;
+        do {
+            if (auto now = p.snapshot()) {
+                CHECK(now->immediate >= previous);
+                previous = now->immediate;
+                CHECK(now->immediate == now->kinds[1]);
+                const auto &interval = now->timing[index(M::CompletionInterval)];
+                CHECK(!interval.samples || interval.max_us == 100);
+            }
+        } while (!finished.load(std::memory_order_acquire));
+        producer.join();
+        const auto end = p.snapshot().value();
+        CHECK(end.immediate + end.missed_completions == 20000);
+        CHECK(end.missed_records == end.missed_completions);
+        CHECK(end.immediate == end.kinds[1]);
+        CHECK(end.timing[index(M::RequestToCompletion)].samples == end.immediate);
+        p.reset(true);
+        CHECK(p.snapshot()->missed_records == 0);
+        std::cout << "[PASS] Presentation timing, classification, reset, invalid clocks and contention\n";
+    }
     DecoderTelemetry first, second;
     CHECK(!first.snapshot().worker.has_value());
     first.preparation.record(FramePreparationOutcome::SoftwareReady);

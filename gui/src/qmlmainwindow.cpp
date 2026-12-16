@@ -501,6 +501,7 @@ struct DeferredSwapTask
     bool pending_overflow_waiting = false;
     qint64 present_interval_us = 0;
     qint64 present_submit_interval_us = 0;
+    GameHub::PresentationKind presentation_kind = GameHub::PresentationKind::NoVideoMix;
 };
 
 class DeferredSwapThread final : public QThread
@@ -572,7 +573,7 @@ protected:
                                                task.pending_frame_waiting,
                                                task.pending_overflow_waiting,
                                                task.present_interval_us,
-                                               task.present_submit_interval_us);
+                                               task.present_submit_interval_us, task.presentation_kind);
             }
 
             {
@@ -2824,6 +2825,14 @@ bool QmlMainWindow::keepVideo() const
 QmlBackend * QmlMainWindow::getBackend()
 {
     return backend;
+}
+
+std::optional<GameHub::PresentationSnapshot> QmlMainWindow::presentationSnapshot(const StreamSession *expected) const
+{
+    Q_ASSERT(QThread::currentThread() == QGuiApplication::instance()->thread());
+    if (!expected || expected != session || session_transition_pending.loadAcquire() != 0)
+        return {};
+    return presentation_telemetry.snapshot();
 }
 
 void QmlMainWindow::setKeepVideo(bool keep)
@@ -5692,6 +5701,8 @@ void QmlMainWindow::completeSessionTransition(
     bool exit_app_on_stream_exit,
     bool preserve_startup_warmup)
 {
+    // The existing render barrier has drained render and deferred swap work.
+    presentation_telemetry.reset(s != nullptr);
     session = s;
     stream_session_active.storeRelease(s ? 1 : 0);
     startup_video_visible_generation.fetchAndAddRelaxed(1);
@@ -6163,7 +6174,7 @@ bool QmlMainWindow::enqueueDeferredSwap(qint64 submit_begin_us,
                                         bool pending_frame_waiting,
                                         bool pending_overflow_waiting,
                                         qint64 present_interval_us,
-                                        qint64 present_submit_interval_us)
+                                        qint64 present_submit_interval_us, GameHub::PresentationKind presentation_kind)
 {
     if (!vulkan_deferred_swap_enabled || !deferred_swap_thread || render_backend != RenderBackend::Vulkan || !placebo_swapchain)
         return false;
@@ -6175,6 +6186,7 @@ bool QmlMainWindow::enqueueDeferredSwap(qint64 submit_begin_us,
     task.pending_overflow_waiting = pending_overflow_waiting;
     task.present_interval_us = present_interval_us;
     task.present_submit_interval_us = present_submit_interval_us;
+    task.presentation_kind = presentation_kind;
     deferred_present_in_flight.storeRelease(1);
     const bool enqueued = deferred_swap_thread->enqueue(task);
     if (!enqueued)
@@ -6188,7 +6200,7 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
                                             bool pending_frame_waiting,
                                             bool pending_overflow_waiting,
                                             qint64 present_interval_us,
-                                            qint64 present_submit_interval_us)
+                                            qint64 present_submit_interval_us, GameHub::PresentationKind presentation_kind)
 {
     auto snapshot_render_schedule_state = [this]() {
         QMutexLocker locker(&render_schedule_mutex);
@@ -6201,6 +6213,7 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
     }
 
     const qint64 submit_begin_local_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+    presentation_telemetry.duration(GameHub::PresentationMetric::DeferredQueueWait, submit_begin_us, submit_begin_local_us);
     if (submit_begin_local_us >= submit_begin_us)
         logLatencyStats("submit_queue_delay", submit_begin_local_us - submit_begin_us);
 
@@ -6213,6 +6226,7 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
         const qint64 pace_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         throttleFramePresentation(paced_interval_s);
         const qint64 pace_end_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        presentation_telemetry.duration(GameHub::PresentationMetric::PacingWait, pace_begin_us, pace_end_us);
         if (pace_end_us >= pace_begin_us)
             logLatencyStats("submit_pacing_wait", pace_end_us - pace_begin_us);
     }
@@ -6220,11 +6234,13 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
     const qint64 submit_call_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
     {
         QMutexLocker locker(&placebo_swapchain_mutex);
-        if (!pl_swapchain_submit_frame(placebo_swapchain))
+        if (!pl_swapchain_submit_frame(placebo_swapchain)) {
+            presentation_telemetry.event(GameHub::PresentationEvent::SubmitFailed);
             qCWarning(chiakiGui) << "Failed to submit Placebo frame on deferred thread!";
-        else {
+        } else {
             confirmVulkanStartup();
             const qint64 submit_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+            presentation_telemetry.duration(GameHub::PresentationMetric::Submit, submit_call_begin_us, submit_us);
             logLatencyStats("pl_swapchain_submit_frame", submit_us - submit_call_begin_us);
             CHIAKI_NOISY_DEBUG().nospace()
                 << "[latency] pl_swapchain_submit_frame_us=" << (submit_us - submit_call_begin_us)
@@ -6265,6 +6281,7 @@ void QmlMainWindow::processDeferredSwapTask(qint64 submit_begin_us,
             pl_swapchain_swap_buffers(placebo_swapchain);
 
             const qint64 swap_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+            presentation_telemetry.completion(presentation_kind, true, submit_begin_us, present_swap_begin_us, swap_us, present_interval_us);
             logSwapInterval(swap_us);
             this->last_swap_return_us.storeRelease(swap_us);
             this->last_present_complete_us.storeRelease(swap_us);
@@ -7296,6 +7313,7 @@ void QmlMainWindow::render()
     const struct pl_frame *direct_frames[] = { &direct_render_frame };
     // pl_frame_mix timestamps are float before libplacebo API 387 and double from it
     const std::remove_cv_t<std::remove_pointer_t<decltype(pl_frame_mix::timestamps)>> direct_timestamps[] = { 0 };
+    bool direct_new_mapping = false;
     if (bypass_frame_queue) {
         AVFrame *incoming = nullptr;
         bool reset_direct_frame = false;
@@ -7331,6 +7349,7 @@ void QmlMainWindow::render()
 
             const bool mapped =
                 pl_map_avframe_ex(placeboGpu(), &direct_frame, &avparams);
+            direct_new_mapping = mapped && direct_frame.num_planes > 0;
 
             if (operations)
                 GameHub::recordRenderMappingOutcome(
@@ -7554,6 +7573,7 @@ void QmlMainWindow::render()
     {
         QMutexLocker locker(&placebo_swapchain_mutex);
         if (!pl_swapchain_start_frame(placebo_swapchain, &sw_frame)) {
+            presentation_telemetry.event(GameHub::PresentationEvent::AcquireFailed);
             const bool surface_renderable = isExposed() && width() > 0 && height() > 0;
             const qint64 now_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
             int failures = 0;
@@ -7590,6 +7610,7 @@ void QmlMainWindow::render()
     swapchain_start_failures.storeRelease(0);
     swapchain_start_failure_first_us = 0;
     const qint64 start_frame_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+    presentation_telemetry.duration(GameHub::PresentationMetric::Acquire, start_frame_begin_us, start_frame_us);
     if (start_frame_us >= start_frame_begin_us)
     {
         const qint64 start_frame_block_us = start_frame_us - start_frame_begin_us;
@@ -7629,8 +7650,16 @@ void QmlMainWindow::render()
     if (render_entry_us_local > 0 && render_to_start_frame_us >= render_entry_us_local)
         logLatencyStats("render_to_start_frame", render_to_start_frame_us - render_entry_us_local);
     // Submit immediately and let the swapchain / render path enforce pacing.
-    auto close_started_frame = [this, timer_owned_playback, present_interval_us, start_frame_us, depth_limit, pending_frame_waiting, pending_overflow_waiting, snapshotQueueDepth, snapshotRenderScheduleState, present_submit_interval_s](bool present) -> bool {
+    const auto presentation_kind = frame_mix.num_frames == 0
+        ? GameHub::PresentationKind::NoVideoMix
+        : (bypass_frame_queue
+            ? (direct_new_mapping ? GameHub::PresentationKind::DirectNewMapping
+                                  : GameHub::PresentationKind::DirectRetainedMapping)
+            : GameHub::PresentationKind::QueuedVideoMix);
+    auto close_started_frame = [this, presentation_kind, timer_owned_playback, present_interval_us, start_frame_us, depth_limit, pending_frame_waiting, pending_overflow_waiting, snapshotQueueDepth, snapshotRenderScheduleState, present_submit_interval_s](bool present) -> bool {
         const qint64 submit_ready_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        if (present)
+            presentation_telemetry.duration(GameHub::PresentationMetric::AcquireToSubmitReady, start_frame_us, submit_ready_us);
         const int queue_depth_now = snapshotQueueDepth();
         if (detailedVerboseTelemetryEnabled()) {
             static qint64 last_present_trace_log_us = 0;
@@ -7685,7 +7714,10 @@ void QmlMainWindow::render()
                     ? 0.80
                     : (present_backpressure_active.loadAcquire() != 0 ? 0.90 : 1.0);
                 const double paced_interval_s = present_submit_interval_s * pace_multiplier;
+                const qint64 pace_start_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
                 throttleFramePresentation(paced_interval_s);
+                presentation_telemetry.duration(GameHub::PresentationMetric::PacingWait, pace_start_us,
+                    static_cast<qint64>(chiaki_time_now_monotonic_us()));
             }
             else
                 throttleFramePresentation(0.0);
@@ -7699,7 +7731,7 @@ void QmlMainWindow::render()
                                                             pending_frame_waiting,
                                                             pending_overflow_waiting,
                                                             present_interval_us,
-                                                            static_cast<qint64>(qMax(1.0, present_submit_interval_s * 1000000.0) + 0.5));
+                                                            static_cast<qint64>(qMax(1.0, present_submit_interval_s * 1000000.0) + 0.5), presentation_kind);
             if (async_enqueued) {
                 async_present_completion = true;
                 present_complete_us = submit_ready_us;
@@ -7708,13 +7740,18 @@ void QmlMainWindow::render()
         if (!async_present_completion) {
             const qint64 submit_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
             qint64 submit_us = submit_begin_us;
+            bool submitted = false;
             {
                 QMutexLocker locker(&placebo_swapchain_mutex);
-                if (!pl_swapchain_submit_frame(placebo_swapchain))
+                if (!pl_swapchain_submit_frame(placebo_swapchain)) {
+                    presentation_telemetry.event(GameHub::PresentationEvent::SubmitFailed);
                     qCWarning(chiakiGui) << "Failed to submit Placebo frame!";
-                else {
+                } else {
+                    submitted = true;
                     confirmVulkanStartup();
                     submit_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+                    if (present)
+                        presentation_telemetry.duration(GameHub::PresentationMetric::Submit, submit_begin_us, submit_us);
             logLatencyStats("pl_swapchain_submit_frame", submit_us - submit_begin_us);
             CHIAKI_NOISY_DEBUG().nospace()
                 << "[latency] pl_swapchain_submit_frame_us=" << (submit_us - submit_begin_us)
@@ -7778,6 +7815,8 @@ void QmlMainWindow::render()
                     pl_swapchain_swap_buffers(placebo_swapchain);
                 }
                 const qint64 swap_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+                if (submitted)
+                    presentation_telemetry.completion(presentation_kind, false, submit_ready_us, present_swap_begin_us, swap_us, present_interval_us);
                 logSwapInterval(swap_us);
                 this->last_swap_return_us.storeRelease(swap_us);
                 present_complete_us = swap_us;
@@ -8040,6 +8079,7 @@ void QmlMainWindow::render()
             logRenderSetupStats(render_call_begin_us, render_call_begin_us - render_setup_begin_us);
         const bool rendered = pl_render_image(placebo_renderer, nullptr, &target_frame, &params);
         if (!rendered) {
+            presentation_telemetry.event(GameHub::PresentationEvent::RenderFailed);
             qCWarning(chiakiGui) << "Failed to render held/overlay-only frame";
             close_started_frame(false);
             finalize_render();
@@ -8047,6 +8087,7 @@ void QmlMainWindow::render()
             return;
         }
         const qint64 render_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        presentation_telemetry.duration(GameHub::PresentationMetric::RenderImage, render_call_begin_us, render_after_us);
         if (render_after_us >= render_call_begin_us) {
             logLatencyStats("render_image", render_after_us - render_call_begin_us);
             if (render_entry_us_local > 0 && render_after_us >= render_entry_us_local)
@@ -8178,6 +8219,7 @@ void QmlMainWindow::render()
         ? pl_render_image(placebo_renderer, &direct_render_frame, &target_frame, &params)
         : pl_render_image_mix(placebo_renderer, &frame_mix, &target_frame, &params)))
     {
+        presentation_telemetry.event(GameHub::PresentationEvent::RenderFailed);
         qCWarning(chiakiGui) << "Failed to render Placebo frame!";
         close_started_frame(false);
         finalize_render();
@@ -8186,6 +8228,7 @@ void QmlMainWindow::render()
     }
     {
         const qint64 render_after_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
+        presentation_telemetry.duration(GameHub::PresentationMetric::RenderImage, render_call_begin_us, render_after_us);
         if (render_after_us >= render_call_begin_us) {
             logLatencyStats("render_image", render_after_us - render_call_begin_us);
             if (render_entry_us_local > 0 && render_after_us >= render_entry_us_local)

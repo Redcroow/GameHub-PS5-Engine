@@ -9,6 +9,30 @@ using namespace GameHub;
 int main()
 {
     {
+        PresentationTelemetry p;
+        p.reset(true);
+        auto s = telemetryJson(p.snapshot().value());
+        CHECK(s.value("last_completion_us").isNull());
+        CHECK(s.value("timing").toObject().value("swap").isNull());
+        p.completion(PresentationKind::DirectNewMapping, false, 100, 200, 500, 16667);
+        p.completion(PresentationKind::DirectRetainedMapping, true, 1000, 2000, 55000, 16667);
+        s = telemetryJson(p.snapshot().value());
+        CHECK(s.value("immediate_completions").toString() == "1");
+        CHECK(s.value("deferred_completions").toString() == "1");
+        CHECK(s.value("direct_new_mapping").toString() == "1");
+        CHECK(s.value("direct_retained_mapping").toString() == "1");
+        CHECK(s.value("last_completion_us").toString() == "55000");
+        CHECK(s.value("target_interval_us").toString() == "16667");
+        auto interval = s.value("timing").toObject().value("completion_interval").toObject();
+        CHECK(interval.value("samples").toString() == "1");
+        CHECK(interval.value("sum_us").toString() == "54500");
+        CHECK(interval.value("over_50ms").toString() == "1");
+        CHECK(s.value("timing").toObject().value("fresh_direct_interval").isNull());
+        PresentationTiming big; big.add(UINT64_MAX);
+        CHECK(presentationTimingJson(big).toObject().value("sum_us").toString() == "18446744073709551615");
+        CHECK(QJsonDocument(telemetryEnvelope(QJsonObject{{"presentation", s}})).toJson(QJsonDocument::Compact).size() < 64 * 1024);
+    }
+    {
         DeliveryWindowSnapshot v{};
         v.start_us = 1;
         v.end_us = 2;

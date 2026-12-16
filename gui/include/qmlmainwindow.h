@@ -2,6 +2,7 @@
 
 #include <QPointer>
 #include "gamehub_session_transition_state.h"
+#include "gamehub_presentation_telemetry.h"
 #include "streamsession.h"
 #include "settings.h"
 
@@ -144,6 +145,8 @@ public:
     void setStreamWindowAdjustable(bool adjustable) { is_stream_window_adjustable = adjustable; }
 
     QmlBackend *getBackend();
+    // GUI-thread only, with session identity and transition validation.
+    std::optional<GameHub::PresentationSnapshot> presentationSnapshot(const StreamSession *expected) const;
 
     VideoPreset videoPreset() const;
     void setVideoPreset(VideoPreset mode);
@@ -218,7 +221,7 @@ private:
                              bool pending_frame_waiting,
                              bool pending_overflow_waiting,
                              qint64 present_interval_us,
-                             qint64 present_submit_interval_us);
+                             qint64 present_submit_interval_us, GameHub::PresentationKind presentation_kind);
     void finalizeDeferredPresentIfIdle();
     void processDeferredSwapTask(qint64 submit_begin_us,
                                  int queue_depth_at_submit,
@@ -226,7 +229,7 @@ private:
                                  bool pending_frame_waiting,
                                  bool pending_overflow_waiting,
                                  qint64 present_interval_us,
-                                 qint64 present_submit_interval_us);
+                                 qint64 present_submit_interval_us, GameHub::PresentationKind presentation_kind);
     void drainDeferredSwaps();
     void setStreamMaxFPS(unsigned int max_fps);
     void createSwapchain();
@@ -416,6 +419,7 @@ private:
     QAtomicInteger<quint64> pending_reset_snapshot_generation = 0;
     QAtomicInteger<quint64> last_reset_snapshot_generation = 0;
     QAtomicInteger<int> stream_session_active = 0;
+    GameHub::PresentationTelemetry presentation_telemetry;
     QMutex kept_frame_mutex;
     AVFrame *kept_frame = nullptr;
     double kept_frame_pts = 0.0;

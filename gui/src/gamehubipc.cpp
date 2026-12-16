@@ -538,13 +538,15 @@ public:
             return telemetry_cache;
         const auto native = session->GetNativeTelemetry();
         const auto graphics = backend->currentDecoderTelemetry();
+        const auto presentation = window->presentationSnapshot(session);
         QJsonObject sample{
             {"sessionId", telemetry_id},
             {"mode", remote_session ? "wan" : "lan"},
             {"captured_us", GameHub::telemetryUnsigned(native.captured_us)},
             {"stream", native.stream ? QJsonValue(GameHub::telemetryJson(*native.stream)) : GameHub::telemetryNull()},
             {"ffmpeg", native.ffmpeg ? QJsonValue(GameHub::telemetryJson(*native.ffmpeg)) : GameHub::telemetryNull()},
-            {"graphics", graphics ? QJsonValue(GameHub::telemetryJson(graphics->snapshot())) : GameHub::telemetryNull()}
+            {"graphics", graphics ? QJsonValue(GameHub::telemetryJson(graphics->snapshot())) : GameHub::telemetryNull()},
+            {"presentation", presentation ? QJsonValue(GameHub::telemetryJson(*presentation)) : GameHub::telemetryNull()}
         };
         telemetry_cache = GameHub::telemetryEnvelope(sample);
         telemetry_clock.start();

@@ -453,6 +453,13 @@ if(CHIAKI_ENABLE_TESTS)
     )
 endif()
 
+# GameHub pipeline snapshot tests.
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-pipeline-snapshot-test tests/pipeline_snapshot_test.cpp)
+    target_compile_features(gamehub-pipeline-snapshot-test PRIVATE cxx_std_17)
+    target_link_libraries(gamehub-pipeline-snapshot-test PRIVATE Threads::Threads)
+endif()
+
 # GameHub Qt frame dispatch and FFmpeg ownership tests.
 if(CHIAKI_ENABLE_TESTS)
     add_executable(gamehub-frame-dispatch-integration-test
@@ -558,4 +565,11 @@ if(CHIAKI_ENABLE_TESTS)
         SDL2::SDL2
         Threads::Threads
     )
+endif()
+
+# GameHub versioned telemetry JSON contract.
+if(CHIAKI_ENABLE_TESTS)
+    add_executable(gamehub-telemetry-json-test tests/telemetry_json_test.cpp)
+    target_compile_features(gamehub-telemetry-json-test PRIVATE cxx_std_17)
+    target_link_libraries(gamehub-telemetry-json-test PRIVATE Qt::Core chiaki-lib FFMPEG::avcodec FFMPEG::avutil)
 endif()

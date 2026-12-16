@@ -739,27 +739,48 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	packet_loss_timer->setInterval(200);
 	packet_loss_timer->start();
 	connect(packet_loss_timer, &QTimer::timeout, this, [this]() {
-		if(packet_loss_history.size() > 10)
-			packet_loss_history.takeFirst();
-		packet_loss_history.append(session.stream_connection.congestion_control.packet_loss);
-		double packet_loss = 0;
-		for(auto v : std::as_const(packet_loss_history))
-			packet_loss += v / packet_loss_history.size();
-		if(packet_loss != average_packet_loss)
-		{
-			average_packet_loss = packet_loss;
-			emit AveragePacketLossChanged();
-		}
-		if(session.stream_connection.video_receiver)
-		{
-			int32_t total = chiaki_video_receiver_get_frames_lost_total(session.stream_connection.video_receiver);
-			if(total > pending_frames_lost)
-			{
-				frames_lost += total - pending_frames_lost;
-				emit FramesLostChanged();
-			}
-			pending_frames_lost = total;
-		}
+        GameHubStreamTelemetry sample{};
+        if(!chiaki_stream_connection_try_get_telemetry(&session.stream_connection, &sample))
+            return;
+        // Preserve the existing overlay's legacy loss estimate without an
+        // unsynchronized read of congestion_control.packet_loss.
+        if(sample.packets_available && sample.packets.completed_windows > 0)
+        {
+            const uint64_t total = sample.packets.legacy_window_received + sample.packets.legacy_window_lost;
+            const double loss = total > 0 ? double(sample.packets.legacy_window_lost) / total : 0;
+            if(packet_loss_history.size() > 10)
+                packet_loss_history.takeFirst();
+            packet_loss_history.append(loss);
+            double packet_loss = 0;
+            for(auto v : std::as_const(packet_loss_history))
+                packet_loss += v / packet_loss_history.size();
+            if(packet_loss != average_packet_loss)
+            {
+                average_packet_loss = packet_loss;
+                emit AveragePacketLossChanged();
+            }
+        }
+        if(sample.bitrate_available && measured_bitrate != sample.measured_bitrate_mbps)
+        {
+            measured_bitrate = sample.measured_bitrate_mbps;
+            emit MeasuredBitrateChanged();
+        }
+        if(sample.video_available)
+        {
+            if(pending_frames_lost_epoch != sample.receiver_epoch)
+            {
+                pending_frames_lost_epoch = sample.receiver_epoch;
+                pending_frames_lost = 0;
+            }
+            const int32_t total = sample.video.legacy_frames_lost;
+            if(total > pending_frames_lost)
+            {
+                const int64_t delta = int64_t(total) - pending_frames_lost;
+                frames_lost = static_cast<int32_t>(std::min<int64_t>(INT32_MAX, int64_t(frames_lost) + delta));
+                emit FramesLostChanged();
+            }
+            pending_frames_lost = total;
+        }
 	});
 
 	StartAudioOutDrainThread();
@@ -2879,11 +2900,6 @@ void StreamSession::FinishManagedRemoteTransport()
 void StreamSession::TriggerFfmpegFrameAvailable()
 {
 	emit FfmpegFrameAvailable();
-	if(measured_bitrate != session.stream_connection.measured_bitrate)
-	{
-		measured_bitrate = session.stream_connection.measured_bitrate;
-		emit MeasuredBitrateChanged();
-	}
 }
 
 bool StreamSession::RequestIDR()
@@ -2986,4 +3002,17 @@ static void FfmpegFrameCb(ChiakiFfmpegDecoder *decoder, void *user)
 {
 	auto session = reinterpret_cast<StreamSession *>(user);
 	StreamSessionPrivate::TriggerFfmpegFrameAvailable(session);
+}
+
+GameHub::NativeTelemetrySnapshot StreamSession::GetNativeTelemetry()
+{
+    GameHub::NativeTelemetrySnapshot result;
+    result.captured_us = chiaki_time_now_monotonic_us();
+    GameHubStreamTelemetry stream{};
+    if(chiaki_stream_connection_try_get_telemetry(&session.stream_connection, &stream))
+        result.stream = stream;
+    GameHubFfmpegDecoderStats decoder{};
+    if(ffmpeg_decoder && chiaki_ffmpeg_decoder_try_get_stats(ffmpeg_decoder, &decoder))
+        result.ffmpeg = decoder;
+    return result;
 }

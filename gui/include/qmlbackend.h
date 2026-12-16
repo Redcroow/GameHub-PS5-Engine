@@ -16,6 +16,7 @@
 #include <QFuture>
 #include <QAtomicInteger>
 #include <QPointer>
+#include <memory>
 #ifdef CHIAKI_HAVE_WEBENGINE
 #include <QQuickWebEngineProfile>
 #include <QWebEngineUrlRequestInterceptor>
@@ -79,6 +80,7 @@ private:
 namespace GameHub
 {
 enum class FramePreparationOutcome;
+struct DecoderTelemetry;
 }
 
 class QmlBackend : public QObject
@@ -128,6 +130,8 @@ public:
     QmlMainWindow *qmlWindow() const;
     QmlSettings *qmlSettings() const;
     StreamSession *qmlSession() const;
+    // GUI thread only. Reacquire for each sample; the returned owner is session-specific.
+    std::shared_ptr<const GameHub::DecoderTelemetry> currentDecoderTelemetry() const;
     QList<QmlController*> qmlControllers() const;
 
     bool discoveryEnabled() const;
@@ -312,6 +316,9 @@ private:
     QFutureWatcher<void> managed_remote_cleanup;
     QPointer<StreamSession> managed_retiring_session;
     QAtomicInteger<quint64> frame_delivery_generation{0};
+    std::weak_ptr<GameHub::DecoderTelemetry> session_telemetry;
+    QPointer<StreamSession> telemetry_session;
+    quint64 telemetry_generation = 0;
     QObject *managed_frame_context = nullptr;
     StreamSession *session = {};
     QThread *frame_thread = {};

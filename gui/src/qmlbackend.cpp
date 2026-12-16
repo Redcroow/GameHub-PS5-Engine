@@ -1302,6 +1302,9 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
     const quint64 frame_generation = frame_delivery_generation.loadAcquire();
     const QPointer<QmlBackend> delivery_backend(this);
     auto decoder_telemetry = std::make_shared<GameHub::DecoderTelemetry>();
+    session_telemetry = decoder_telemetry;
+    telemetry_session = session;
+    telemetry_generation = frame_generation;
 
     std::shared_ptr<GameHub::RenderFrameTag> render_frame_tag;
 
@@ -1351,7 +1354,9 @@ void QmlBackend::createSession(const StreamSessionConnectInfo &connect_info)
         const qint64 prepare_begin_us = static_cast<qint64>(chiaki_time_now_monotonic_us());
         const auto preparation_outcome =
             prepareFrameForPresentation(frame, use_opengl_renderer);
-        if (!decoder_telemetry->preparation.record(preparation_outcome))
+        const bool preparation_ready = decoder_telemetry->preparation.record(preparation_outcome);
+        decoder_telemetry->publishWorkerSnapshot(telemetry_now_us);
+        if (!preparation_ready)
         {
             av_frame_free(&frame.frame);
             return;
@@ -3074,4 +3079,13 @@ void PsnConnectionWorker::ConnectPsnConnection(StreamSession *session, const QSt
 {
     ChiakiErrorCode result = session->ConnectPsnConnection(duid, ps5);
     emit resultReady(result);
+}
+
+// GUI-thread access only: do not acquire a retired session's telemetry.
+std::shared_ptr<const GameHub::DecoderTelemetry> QmlBackend::currentDecoderTelemetry() const
+{
+    if (!session || telemetry_session.data() != session ||
+        telemetry_generation != frame_delivery_generation.loadAcquire())
+        return {};
+    return session_telemetry.lock();
 }

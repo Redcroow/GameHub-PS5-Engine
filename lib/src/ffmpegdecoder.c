@@ -402,6 +402,15 @@ chiaki_ffmpeg_decoder_get_stats(ChiakiFfmpegDecoder *decoder)
 	return stats;
 }
 
+CHIAKI_EXPORT bool chiaki_ffmpeg_decoder_try_get_stats(ChiakiFfmpegDecoder *decoder, GameHubFfmpegDecoderStats *out)
+{
+    if(!decoder || !out || chiaki_mutex_trylock(&decoder->mutex) != CHIAKI_ERR_SUCCESS)
+        return false;
+    *out = decoder->telemetry;
+    chiaki_mutex_unlock(&decoder->mutex);
+    return true;
+}
+
 CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDecoder *decoder, int32_t *frames_lost)
 {
 	chiaki_mutex_lock(&decoder->mutex);

@@ -8,6 +8,8 @@
 #include <memory>
 #include <cmath>
 #include <limits>
+#include <mutex>
+#include <optional>
 
 namespace GameHub
 {
@@ -25,6 +27,18 @@ inline std::int64_t normalizeTelemetryClockUs(
     return static_cast<std::int64_t>(now_us);
 }
 
+struct DeliveryWindowSnapshot
+{
+    std::int64_t start_us = 0;
+    std::int64_t end_us = 0;
+    std::int64_t min_interval_us = 0;
+    std::int64_t max_interval_us = 0;
+    std::int64_t sum_interval_us = 0;
+    int samples = 0;
+    std::int64_t lost_samples = 0;
+    std::int64_t recovered_samples = 0;
+};
+
 struct DecoderDeliveryStats
 {
     std::int64_t last_sample_us = 0;
@@ -36,6 +50,8 @@ struct DecoderDeliveryStats
     int samples = 0;
     std::int64_t lost_samples = 0;
     std::int64_t recovered_samples = 0;
+
+    std::optional<DeliveryWindowSnapshot> completed;
 
     bool record(
         std::int64_t now_us,
@@ -101,6 +117,14 @@ struct DecoderDeliveryStats
 
     void resetWindow(std::int64_t now_us)
     {
+        // Preserve the completed window before resetting the worker-owned counters.
+        if (now_us > 0 && last_log_us > 0 && now_us >= last_log_us && samples > 0)
+            completed = DeliveryWindowSnapshot{
+                last_log_us, now_us,
+                min_interval_us, max_interval_us, sum_interval_us, samples, lost_samples, recovered_samples};
+        else
+            completed.reset();
+
         last_log_us = now_us;
         min_interval_us = 0;
         max_interval_us = 0;
@@ -131,6 +155,20 @@ inline bool trySecondsToMicroseconds(
     return true;
 }
 
+struct PtsWindowSnapshot
+{
+    std::int64_t start_us = 0;
+    std::int64_t end_us = 0;
+    std::int64_t min_interval_us = 0;
+    std::int64_t max_interval_us = 0;
+    std::int64_t sum_interval_us = 0;
+    std::int64_t min_duration_us = 0;
+    std::int64_t max_duration_us = 0;
+    std::int64_t sum_duration_us = 0;
+    int samples = 0;
+    int duration_samples = 0;
+};
+
 struct DecoderFramePtsStats
 {
     std::int64_t last_log_us = 0;
@@ -147,6 +185,8 @@ struct DecoderFramePtsStats
 
     int samples = 0;
     int duration_samples = 0;
+
+    std::optional<PtsWindowSnapshot> completed;
 
     std::int64_t averageIntervalUs() const
     {
@@ -249,6 +289,14 @@ struct DecoderFramePtsStats
 
     void resetWindow(std::int64_t now_us)
     {
+        // Preserve the completed window before resetting the worker-owned counters.
+        if (now_us > 0 && last_log_us > 0 && now_us >= last_log_us && (samples > 0 || duration_samples > 0))
+            completed = PtsWindowSnapshot{
+                last_log_us, now_us,
+                min_interval_us, max_interval_us, sum_interval_us, min_duration_us, max_duration_us, sum_duration_us, samples, duration_samples};
+        else
+            completed.reset();
+
         last_log_us = now_us;
 
         min_interval_us = 0;
@@ -524,6 +572,144 @@ inline void recordRenderMappingFallback(
         stats.queue_zero_copy_fallback_requests.add();
 }
 
+// Values copied by the frame worker; never read its mutable measurements
+// directly from another thread. Missing or contended samples stay unavailable.
+struct WorkerTelemetrySnapshot
+{
+    std::int64_t captured_us = 0;
+    FramePreparationStats preparation;
+    std::optional<DeliveryWindowSnapshot> delivery;
+    std::optional<PtsWindowSnapshot> pts;
+};
+
+struct FrameHandoffSnapshot
+{
+    std::uint64_t missing_decoder_callbacks = 0;
+    std::uint64_t empty_pulls = 0;
+    std::uint64_t empty_pull_legacy_lost_frames = 0;
+    std::uint64_t empty_pull_negative_loss_reports = 0;
+    std::uint64_t dispatch_attempts = 0;
+    std::uint64_t dispatch_accepted = 0;
+    std::uint64_t dispatch_rejected = 0;
+    std::uint64_t present_calls = 0;
+    std::uint64_t stale_frame_callbacks = 0;
+    std::uint64_t stale_dispatch_frames = 0;
+    std::uint64_t reveal_refused_frames = 0;
+    std::uint64_t dispatch_discarded_before_execution = 0;
+};
+
+inline FrameHandoffSnapshot snapshotFrameHandoffStats(const FrameHandoffStats &source) noexcept
+{
+    FrameHandoffSnapshot out;
+    out.missing_decoder_callbacks = source.missing_decoder_callbacks.load();
+    out.empty_pulls = source.empty_pulls.load();
+    out.empty_pull_legacy_lost_frames = source.empty_pull_legacy_lost_frames.load();
+    out.empty_pull_negative_loss_reports = source.empty_pull_negative_loss_reports.load();
+    out.dispatch_attempts = source.dispatch_attempts.load();
+    out.dispatch_accepted = source.dispatch_accepted.load();
+    out.dispatch_rejected = source.dispatch_rejected.load();
+    out.present_calls = source.present_calls.load();
+    out.stale_frame_callbacks = source.stale_frame_callbacks.load();
+    out.stale_dispatch_frames = source.stale_dispatch_frames.load();
+    out.reveal_refused_frames = source.reveal_refused_frames.load();
+    out.dispatch_discarded_before_execution = source.dispatch_discarded_before_execution.load();
+    return out;
+}
+
+struct RenderOperationSnapshot
+{
+    std::uint64_t direct_pending_replaced = 0;
+    std::uint64_t pending_stale_dropped = 0;
+    std::uint64_t pending_stale_rejected = 0;
+    std::uint64_t pending_overflow_dropped = 0;
+    std::uint64_t pending_overflow_replaced = 0;
+    std::uint64_t pending_overflow_evicted = 0;
+    std::uint64_t pending_rollback_pruned = 0;
+    std::uint64_t stored_stale_dropped = 0;
+    std::uint64_t session_transition_rejected = 0;
+    std::uint64_t queue_map_attempts = 0;
+    std::uint64_t queue_map_successes = 0;
+    std::uint64_t queue_map_failures = 0;
+    std::uint64_t queue_map_no_planes = 0;
+    std::uint64_t queue_zero_copy_fallback_requests = 0;
+    std::uint64_t direct_map_attempts = 0;
+    std::uint64_t direct_map_successes = 0;
+    std::uint64_t direct_map_failures = 0;
+    std::uint64_t direct_map_no_planes = 0;
+    std::uint64_t direct_zero_copy_fallback_requests = 0;
+    std::uint64_t queue_discard_update = 0;
+    std::uint64_t queue_discard_timeline_reset = 0;
+    std::uint64_t queue_discard_requested_reset = 0;
+    std::uint64_t queue_discard_session_reset = 0;
+    std::uint64_t queue_discard_destroy = 0;
+    std::uint64_t queue_discard_unclassified = 0;
+};
+
+inline RenderOperationSnapshot snapshotRenderOperationStats(const RenderOperationStats &source) noexcept
+{
+    RenderOperationSnapshot out;
+    out.direct_pending_replaced = source.direct_pending_replaced.load();
+    out.pending_stale_dropped = source.pending_stale_dropped.load();
+    out.pending_stale_rejected = source.pending_stale_rejected.load();
+    out.pending_overflow_dropped = source.pending_overflow_dropped.load();
+    out.pending_overflow_replaced = source.pending_overflow_replaced.load();
+    out.pending_overflow_evicted = source.pending_overflow_evicted.load();
+    out.pending_rollback_pruned = source.pending_rollback_pruned.load();
+    out.stored_stale_dropped = source.stored_stale_dropped.load();
+    out.session_transition_rejected = source.session_transition_rejected.load();
+    out.queue_map_attempts = source.queue_map_attempts.load();
+    out.queue_map_successes = source.queue_map_successes.load();
+    out.queue_map_failures = source.queue_map_failures.load();
+    out.queue_map_no_planes = source.queue_map_no_planes.load();
+    out.queue_zero_copy_fallback_requests = source.queue_zero_copy_fallback_requests.load();
+    out.direct_map_attempts = source.direct_map_attempts.load();
+    out.direct_map_successes = source.direct_map_successes.load();
+    out.direct_map_failures = source.direct_map_failures.load();
+    out.direct_map_no_planes = source.direct_map_no_planes.load();
+    out.direct_zero_copy_fallback_requests = source.direct_zero_copy_fallback_requests.load();
+    out.queue_discard_update = source.queue_discard_update.load();
+    out.queue_discard_timeline_reset = source.queue_discard_timeline_reset.load();
+    out.queue_discard_requested_reset = source.queue_discard_requested_reset.load();
+    out.queue_discard_session_reset = source.queue_discard_session_reset.load();
+    out.queue_discard_destroy = source.queue_discard_destroy.load();
+    out.queue_discard_unclassified = source.queue_discard_unclassified.load();
+    return out;
+}
+
+struct RenderSnapshot
+    : RenderOperationSnapshot
+{
+    std::uint64_t tag_attached = 0;
+    std::uint64_t tag_occupied = 0;
+    std::uint64_t tag_unavailable = 0;
+    std::uint64_t tag_missing_frame = 0;
+    std::uint64_t derived_tag_failures = 0;
+    RenderOperationSnapshot replay;
+    RenderOperationSnapshot reset_seed;
+};
+
+inline RenderSnapshot snapshotRenderStats(const RenderStats &source) noexcept
+{
+    RenderSnapshot out;
+    static_cast<RenderOperationSnapshot &>(out) = snapshotRenderOperationStats(source);
+    out.tag_attached = source.tag_attached.load();
+    out.tag_occupied = source.tag_occupied.load();
+    out.tag_unavailable = source.tag_unavailable.load();
+    out.tag_missing_frame = source.tag_missing_frame.load();
+    out.derived_tag_failures = source.derived_tag_failures.load();
+    out.replay = snapshotRenderOperationStats(source.replay);
+    out.reset_seed = snapshotRenderOperationStats(source.reset_seed);
+    return out;
+}
+
+// Each group is a best-effort observation, not an atomic pipeline transaction.
+struct PipelineTelemetrySnapshot
+{
+    std::optional<WorkerTelemetrySnapshot> worker;
+    FrameHandoffSnapshot handoff;
+    RenderSnapshot render;
+};
+
 struct DecoderTelemetry
 {
     DecoderDeliveryStats delivery;
@@ -531,6 +717,52 @@ struct DecoderTelemetry
     FramePreparationStats preparation;
     FrameHandoffStats handoff;
     RenderStats render;
+
+    // Called only by the frame worker after recording preparation. No waiting
+    // for a consumer, no per-frame allocation, at most one copy per second
+    // in the normal monotonic-clock case.
+    void publishWorkerSnapshot(std::int64_t now_us)
+    {
+        if (now_us > 0 && last_worker_publication_us_ > 0 &&
+            now_us >= last_worker_publication_us_ &&
+            now_us - last_worker_publication_us_ < 1000000)
+            return;
+
+        std::unique_lock<std::mutex> lock(worker_mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+            return;
+
+        if (now_us <= 0)
+        {
+            worker_snapshot_.reset();
+            last_worker_publication_us_ = 0;
+            return;
+        }
+        worker_snapshot_ = WorkerTelemetrySnapshot{
+            now_us, preparation, delivery.completed, pts.completed};
+        last_worker_publication_us_ = now_us;
+    }
+
+    // Safe for a consumer holding a shared owner of this session's telemetry.
+    // Missing worker samples are not converted into zero-valued measurements.
+    PipelineTelemetrySnapshot snapshot() const
+    {
+        PipelineTelemetrySnapshot out;
+        {
+            std::unique_lock<std::mutex> lock(worker_mutex_, std::try_to_lock);
+            if (lock.owns_lock())
+                out.worker = worker_snapshot_;
+        }
+        out.handoff = snapshotFrameHandoffStats(handoff);
+        out.render = snapshotRenderStats(render);
+        return out;
+    }
+
+private:
+    // Only the frame worker accesses the publication timestamp.
+    std::int64_t last_worker_publication_us_ = 0;
+    mutable std::mutex worker_mutex_;
+    std::optional<WorkerTelemetrySnapshot> worker_snapshot_;
 };
 
 // One lifecycle per dispatched frame.

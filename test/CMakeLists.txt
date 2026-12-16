@@ -177,3 +177,14 @@ if(CHIAKI_ENABLE_FFMPEG_DECODER)
         TIMEOUT 20
     )
 endif()
+
+# Native telemetry snapshot and lifetime regression tests.
+if(CHIAKI_ENABLE_FFMPEG_DECODER)
+    find_package(Threads REQUIRED)
+    add_executable(gamehub-native-snapshot-test gamehub_native_snapshot_test.cpp)
+    target_compile_features(gamehub-native-snapshot-test PRIVATE cxx_std_17)
+    target_link_libraries(gamehub-native-snapshot-test PRIVATE
+        chiaki-lib FFMPEG::avcodec FFMPEG::avutil Threads::Threads)
+    add_test(NAME gamehub-native-snapshot COMMAND gamehub-native-snapshot-test)
+    set_tests_properties(gamehub-native-snapshot PROPERTIES TIMEOUT 30)
+endif()

@@ -26,6 +26,8 @@
 
 #include "utils.h"
 #include "pb_utils.h"
+#include "gamehub_native_video_snapshot.h"
+#include <math.h>
 
 
 #define STREAM_CONNECTION_PORT 9296
@@ -91,6 +93,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
 		goto error_state_cond;
 
 	stream_connection->video_receiver = NULL;
+	stream_connection->measured_bitrate = 0;
+	stream_connection->telemetry_receiver_epoch = 0;
+	stream_connection->telemetry_final_video_available = false;
+	stream_connection->telemetry_final_video = (GameHubVideoReceiverSnapshot){0};
+	stream_connection->telemetry_bitrate_available = false;
 	stream_connection->audio_receiver = NULL;
 	stream_connection->haptics_receiver = NULL;
 
@@ -206,6 +213,12 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
 		chiaki_mutex_unlock(&stream_connection->state_mutex);
 		goto err_haptics_receiver;
 	}
+
+	if(stream_connection->telemetry_receiver_epoch < UINT64_MAX)
+		stream_connection->telemetry_receiver_epoch++;
+	stream_connection->telemetry_final_video_available = false;
+	stream_connection->telemetry_bitrate_available = false;
+	stream_connection->measured_bitrate = 0;
 
 	stream_connection->state = STATE_TAKION_CONNECT;
 	stream_connection->state_finished = false;
@@ -363,6 +376,7 @@ close_takion:
 
 err_video_receiver:
 	chiaki_mutex_lock(&stream_connection->state_mutex);
+	gamehub_store_final_video_locked(stream_connection);
 	chiaki_video_receiver_free(stream_connection->video_receiver);
 	stream_connection->video_receiver = NULL;
 	chiaki_mutex_unlock(&stream_connection->state_mutex);
@@ -702,6 +716,7 @@ static void stream_connection_takion_data_idle(ChiakiStreamConnection *stream_co
 			 q.upstream_loss,
 			 q.disable_upstream_audio, q.rtt, q.loss);
 		stream_connection->measured_bitrate = chiaki_stream_stats_bitrate(&stream_connection->video_receiver->frame_processor.stream_stats, stream_connection->session->connect_info.video_profile.max_fps) / 1000000.0;
+		stream_connection->telemetry_bitrate_available = isfinite(stream_connection->measured_bitrate) && stream_connection->measured_bitrate >= 0;
 		CHIAKI_LOGV(stream_connection->log, "StreamConnection measured bitrate: %.4f MBit/s", stream_connection->measured_bitrate);
 		chiaki_stream_stats_reset(&stream_connection->video_receiver->frame_processor.stream_stats);
 		break;
@@ -1299,4 +1314,28 @@ CHIAKI_EXPORT ChiakiErrorCode stream_connection_send_idr_request(ChiakiStreamCon
 
 	CHIAKI_LOGI(stream_connection->log, "StreamConnection requesting IDR frame");
 	return chiaki_takion_send_message_data(&stream_connection->takion, 1, 2, buf, stream.bytes_written, NULL);
+}
+
+CHIAKI_EXPORT bool chiaki_stream_connection_try_get_telemetry(ChiakiStreamConnection *connection, GameHubStreamTelemetry *out)
+{
+    if(!connection || !out || chiaki_mutex_trylock(&connection->state_mutex) != CHIAKI_ERR_SUCCESS)
+        return false;
+    GameHubStreamTelemetry value = {0};
+    value.receiver_epoch = connection->telemetry_receiver_epoch;
+    if(connection->video_receiver)
+        value.video_available = gamehub_collect_video_snapshot(connection->video_receiver, &value.video, true);
+    else if(connection->telemetry_final_video_available)
+    {
+        value.video = connection->telemetry_final_video;
+        value.video_available = true;
+        value.video_final = true;
+    }
+    value.bitrate_available = connection->telemetry_bitrate_available;
+    if(value.bitrate_available)
+        value.measured_bitrate_mbps = connection->measured_bitrate;
+    chiaki_mutex_unlock(&connection->state_mutex);
+    // Connection lifetime is owned by the caller; no receiver pointer is used.
+    value.packets_available = chiaki_packet_stats_try_get_telemetry(&connection->packet_stats, &value.packets);
+    *out = value;
+    return true;
 }

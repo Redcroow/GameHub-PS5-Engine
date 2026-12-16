@@ -43,6 +43,7 @@
 #include <QThread>
 #include <QWaitCondition>
 #include <QAtomicInteger>
+#include <optional>
 #if CHIAKI_GUI_ENABLE_SPEEX
 #include <QQueue>
 #include <speex/speex_echo.h>
@@ -150,6 +151,16 @@ struct MicBuf
 	uint32_t current_byte;
 };
 
+namespace GameHub
+{
+struct NativeTelemetrySnapshot
+{
+    uint64_t captured_us = 0;
+    std::optional<GameHubStreamTelemetry> stream;
+    std::optional<GameHubFfmpegDecoderStats> ffmpeg;
+};
+}
+
 class StreamSession : public QObject
 {
 	friend class StreamSessionPrivate;
@@ -185,6 +196,7 @@ class StreamSession : public QObject
 		double average_packet_loss = 0;
 		int32_t frames_lost = 0;
 		int32_t pending_frames_lost = 0;
+		uint64_t pending_frames_lost_epoch = 0;
 		double packet_loss_max = 0;
 		QList<double> packet_loss_history;
 		QAtomicInteger<quint64> decoder_flush_generation{0};
@@ -366,6 +378,8 @@ class StreamSession : public QObject
 		ChiakiLog *GetChiakiLog()				{ return log.GetChiakiLog(); }
 		QList<Controller *> GetControllers()	{ return controllers.values(); }
 		ChiakiFfmpegDecoder *GetFfmpegDecoder()	{ return ffmpeg_decoder; }
+        // GUI thread only, while this StreamSession is alive.
+        GameHub::NativeTelemetrySnapshot GetNativeTelemetry();
 #if CHIAKI_LIB_ENABLE_PI_DECODER
 		ChiakiPiDecoder *GetPiDecoder()	{ return pi_decoder; }
 #endif

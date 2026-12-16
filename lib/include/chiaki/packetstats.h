@@ -10,9 +10,23 @@
 extern "C" {
 #endif
 
+// Independent cumulative observations; never reset by congestion control.
+// Generation counts include all producers of packet generations, not just video.
+// The last legacy window preserves the existing congestion-control calculation.
+typedef struct gamehub_packet_telemetry_t
+{
+    uint64_t generation_received_total;
+    uint64_t generation_lost_total;
+    uint64_t sequence_received_total;
+    uint64_t completed_windows;
+    uint64_t legacy_window_received;
+    uint64_t legacy_window_lost;
+} GameHubPacketTelemetry;
+
 typedef struct chiaki_packet_stats_t
 {
 	ChiakiMutex mutex;
+	GameHubPacketTelemetry telemetry;
 
 	// For generations of packets, i.e. where we know the number of expected packets per generation
 	uint64_t gen_received;
@@ -30,6 +44,8 @@ CHIAKI_EXPORT void chiaki_packet_stats_reset(ChiakiPacketStats *stats);
 CHIAKI_EXPORT void chiaki_packet_stats_push_generation(ChiakiPacketStats *stats, uint64_t received, uint64_t lost);
 CHIAKI_EXPORT void chiaki_packet_stats_push_seq(ChiakiPacketStats *stats, ChiakiSeqNum16 seq_num);
 CHIAKI_EXPORT void chiaki_packet_stats_get(ChiakiPacketStats *stats, bool reset, uint64_t *received, uint64_t *lost);
+// Non-destructive, non-blocking read. Output is unchanged on contention.
+CHIAKI_EXPORT bool chiaki_packet_stats_try_get_telemetry(ChiakiPacketStats *stats, GameHubPacketTelemetry *out);
 
 #ifdef __cplusplus
 }

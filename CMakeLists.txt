@@ -373,6 +373,16 @@ if(CHIAKI_ENABLE_TESTS)
         )
     endif()
 
+    if(TARGET gamehub-pipeline-snapshot-test)
+        add_test(NAME gamehub-pipeline-snapshot COMMAND gamehub-pipeline-snapshot-test)
+        set_tests_properties(gamehub-pipeline-snapshot PROPERTIES TIMEOUT 30)
+    endif()
+
+    if(TARGET gamehub-telemetry-json-test)
+        add_test(NAME gamehub-telemetry-json COMMAND gamehub-telemetry-json-test)
+        set_tests_properties(gamehub-telemetry-json PROPERTIES TIMEOUT 30)
+    endif()
+
     if(TARGET gamehub-frame-dispatch-integration-test)
         add_test(NAME gamehub-frame-dispatch-integration
                  COMMAND gamehub-frame-dispatch-integration-test)

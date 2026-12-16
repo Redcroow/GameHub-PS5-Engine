@@ -7,6 +7,8 @@
 #include <ps5registrationservice.h>
 #include <qmlmainwindow.h>
 #include <qmlbackend.h>
+#include "gamehub_telemetry_json.h"
+#include <QUuid>
 #include <controllermanager.h>
 #ifdef CHIAKI_GUI_ENABLE_SDL_GAMECONTROLLER
 #include <SDL.h>
@@ -517,6 +519,38 @@ public:
         return mailbox.GetSession();
     }
 
+    // GUI-thread only, on demand. No sampling timer or change to session.status.
+    QJsonObject GetTelemetry()
+    {
+        if(closing || phase != "connected" || !video_ready || !window)
+            return GameHub::telemetryEnvelope();
+        auto *backend = window->getBackend();
+        auto *session = backend ? backend->qmlSession() : nullptr;
+        if(!session || !session->GetConnected() || backend->managedSessionRetiring() || backend->managedRemoteCleaning())
+            return GameHub::telemetryEnvelope();
+        if(telemetry_owner.data() != session || telemetry_id.isEmpty()) {
+            telemetry_owner = session;
+            telemetry_id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            telemetry_clock.invalidate();
+            telemetry_cache = QJsonObject{};
+        }
+        if(telemetry_clock.isValid() && telemetry_clock.elapsed() < 1000)
+            return telemetry_cache;
+        const auto native = session->GetNativeTelemetry();
+        const auto graphics = backend->currentDecoderTelemetry();
+        QJsonObject sample{
+            {"sessionId", telemetry_id},
+            {"mode", remote_session ? "wan" : "lan"},
+            {"captured_us", GameHub::telemetryUnsigned(native.captured_us)},
+            {"stream", native.stream ? QJsonValue(GameHub::telemetryJson(*native.stream)) : GameHub::telemetryNull()},
+            {"ffmpeg", native.ffmpeg ? QJsonValue(GameHub::telemetryJson(*native.ffmpeg)) : GameHub::telemetryNull()},
+            {"graphics", graphics ? QJsonValue(GameHub::telemetryJson(graphics->snapshot())) : GameHub::telemetryNull()}
+        };
+        telemetry_cache = GameHub::telemetryEnvelope(sample);
+        telemetry_clock.start();
+        return telemetry_cache;
+    }
+
     QString Start(const QString &id, const QString &source, bool via_psn = false)
     {
         if(Busy())
@@ -532,6 +566,10 @@ public:
         CloseInputControllers(); // No navigation handles during a stream.
         if(input_enabled) PublishInputState(QStringLiteral("suspended"), {}, true);
         locked = true;
+        telemetry_owner.clear();
+        telemetry_id.clear();
+        telemetry_clock.invalidate();
+        telemetry_cache = QJsonObject{};
         console_id = id;
         source_window = source;
         local_address.clear();
@@ -918,6 +956,10 @@ private:
 
     void Finish()
     {
+        telemetry_owner.clear();
+        telemetry_id.clear();
+        telemetry_clock.invalidate();
+        telemetry_cache = QJsonObject{};
         timer.stop();
         if(window)
             window->hide();
@@ -967,6 +1009,10 @@ private:
     std::unique_ptr<QmlMainWindow> window;
     QTimer timer;
     QElapsedTimer elapsed;
+    QPointer<StreamSession> telemetry_owner;
+    QString telemetry_id;
+    QElapsedTimer telemetry_clock;
+    QJsonObject telemetry_cache;
     bool locked = false;
     bool closing = false;
     bool launch_pending = false;
@@ -1051,7 +1097,9 @@ QJsonObject HandleOperationRequest(
 
                 QJsonObject response;
 
-                if(name == "remote.status")
+                if(name == "session.telemetry")
+                    response = success(stream.GetTelemetry());
+                else if(name == "remote.status")
                     response = success(remote.GetStatus());
                 else if(name == "remote.refresh") {
                     const auto error = remote.Begin();
@@ -1198,11 +1246,19 @@ QJsonObject HandleOperationRequest(
         if(name == "session.activate.remote" || name == "session.activate.local")
             return ErrorResponse(id, "activation_unavailable");
 
+        // Optional telemetry must never terminate a working stream.
+        if(name == "session.telemetry")
+            return ErrorResponse(id, "telemetry_unavailable");
+
         // Fail closed rather than leaving the transport blocked.
         // The writer's existing error path shuts down the engine.
         throw std::runtime_error("Operation dispatch unavailable");
     }
 
+    if(name == "session.telemetry") {
+        try { return result.get(); }
+        catch(...) { return ErrorResponse(id, "telemetry_unavailable"); }
+    }
     return result.get();
 }
 
@@ -1319,7 +1375,7 @@ QJsonObject HandleRequest(const QByteArray &line, bool &shutdown,
         return response;
     }
 
-    if(name == "remote.status" || name == "remote.refresh" ||
+    if(name == "session.telemetry" || name == "remote.status" || name == "remote.refresh" ||
        name == "psn.status" ||
        name == "psn.login.begin" ||
        name == "psn.login.submit" ||
